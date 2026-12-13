@@ -40,6 +40,13 @@ class MainActivity : FlutterActivity() {
         handleShareIntent(intent)
     }
 
+    override fun onDestroy() {
+        pendingInstallResult = null
+        shareSink = null
+        shareExecutor.shutdown()
+        super.onDestroy()
+    }
+
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == REQUEST_INSTALL_APK) {
@@ -63,9 +70,20 @@ class MainActivity : FlutterActivity() {
             private var callback: GnssStatus.Callback? = null
 
             override fun onListen(args: Any?, events: EventChannel.EventSink) {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) {
+                    events.error("UNSUPPORTED", "GNSS status requires Android 7+", null)
+                    return
+                }
                 val lm =
                     getSystemService(Context.LOCATION_SERVICE) as LocationManager
-                callback = object : GnssStatus.Callback() {
+                callback?.let { prev ->
+                    try {
+                        lm.unregisterGnssStatusCallback(prev)
+                    } catch (_: Exception) {
+                    }
+                    callback = null
+                }
+                val cb = object : GnssStatus.Callback() {
                     override fun onSatelliteStatusChanged(status: GnssStatus) {
                         var used = 0
                         val total = status.satelliteCount
@@ -75,14 +93,25 @@ class MainActivity : FlutterActivity() {
                         events.success(mapOf("used" to used, "total" to total))
                     }
                 }
+                callback = cb
                 try {
-                    lm.registerGnssStatusCallback(callback!!, null)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        lm.registerGnssStatusCallback(
+                            ContextCompat.getMainExecutor(this@MainActivity),
+                            cb,
+                        )
+                    } else {
+                        @Suppress("DEPRECATION")
+                        lm.registerGnssStatusCallback(cb, mainHandler)
+                    }
                 } catch (e: SecurityException) {
+                    callback = null
                     events.error("PERMISSION", "Location permission missing", null)
                 }
             }
 
             override fun onCancel(args: Any?) {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
                 val lm =
                     getSystemService(Context.LOCATION_SERVICE) as LocationManager
                 callback?.let {
@@ -144,8 +173,8 @@ class MainActivity : FlutterActivity() {
                     )
                     val intent = Intent(Intent.ACTION_VIEW).apply {
                         setDataAndType(uri, "application/vnd.android.package-archive")
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        putExtra(Intent.EXTRA_RETURN_RESULT, true)
                     }
                     pendingInstallResult = result
                     startActivityForResult(intent, REQUEST_INSTALL_APK)
@@ -170,22 +199,30 @@ class MainActivity : FlutterActivity() {
         ).setMethodCallHandler { call, result ->
             when (call.method) {
                 "start" -> {
-                    ContextCompat.startForegroundService(
-                        this,
-                        Intent(this, TrackRecordingService::class.java),
-                    )
-                    result.success(null)
+                    try {
+                        ContextCompat.startForegroundService(
+                            this,
+                            Intent(this, TrackRecordingService::class.java),
+                        )
+                        result.success(null)
+                    } catch (e: Exception) {
+                        result.error("TRACK_SERVICE", e.message, null)
+                    }
                 }
                 "stop" -> {
-                    stopService(Intent(this, TrackRecordingService::class.java))
-                    result.success(null)
+                    try {
+                        stopService(Intent(this, TrackRecordingService::class.java))
+                        result.success(null)
+                    } catch (e: Exception) {
+                        result.error("TRACK_SERVICE", e.message, null)
+                    }
                 }
                 else -> result.notImplemented()
             }
         }
     }
 
-    // "Open with Patok": a PDF shared from another app arrives as
+    // "Open with Patok": a PDF or DXF shared from another app arrives as
     // ACTION_SEND (EXTRA_STREAM), ACTION_SEND_MULTIPLE (a list of streams)
     // or ACTION_VIEW (data). The content URI is copied into the app cache
     // on a background thread and its path is delivered to Dart — buffered
@@ -193,7 +230,7 @@ class MainActivity : FlutterActivity() {
     // stream is active (app already running). Copy failures are reported
     // to Dart instead of failing silently.
     private var shareSink: EventChannel.EventSink? = null
-    private val pendingSharedPdfs = mutableListOf<String>()
+    private val pendingSharedFiles = mutableListOf<String>()
     private val pendingShareErrors = mutableListOf<String>()
     private val shareExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -205,8 +242,8 @@ class MainActivity : FlutterActivity() {
         ).setStreamHandler(object : EventChannel.StreamHandler {
             override fun onListen(args: Any?, events: EventChannel.EventSink) {
                 shareSink = events
-                pendingSharedPdfs.forEach { events.success(it) }
-                pendingSharedPdfs.clear()
+                pendingSharedFiles.forEach { events.success(it) }
+                pendingSharedFiles.clear()
                 pendingShareErrors.forEach {
                     events.error("SHARE_COPY", it, null)
                 }
@@ -233,7 +270,7 @@ class MainActivity : FlutterActivity() {
                 }
             }
             Intent.ACTION_SEND_MULTIPLE -> {
-                // Several files shared at once: import the first PDF.
+                // Several files shared at once: import the first file.
                 val uris: List<Uri>? =
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                         intent.getParcelableArrayListExtra(
@@ -250,15 +287,16 @@ class MainActivity : FlutterActivity() {
             else -> null
         }
         val safeUri = uri ?: return
+        if (shareExecutor.isShutdown) return
         // A 50–200 MB GeoPDF copy blocks the UI thread for seconds on slow
         // storage, so copy on a background thread and deliver on the main
         // thread.
         shareExecutor.execute {
             try {
-                val path = copySharedPdfToCache(safeUri)
-                mainHandler.post { deliverSharedPdf(path) }
+                val path = copySharedFileToCache(safeUri)
+                mainHandler.post { deliverSharedFile(path) }
             } catch (e: Exception) {
-                Log.e("Patok", "Failed to copy shared PDF", e)
+                Log.e("Patok", "Failed to copy shared file", e)
                 mainHandler.post {
                     deliverShareError(
                         "Couldn't open the shared file: ${e.message ?: "copy failed"}",
@@ -268,8 +306,8 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    private fun deliverSharedPdf(path: String) {
-        shareSink?.success(path) ?: run { pendingSharedPdfs.add(path) }
+    private fun deliverSharedFile(path: String) {
+        shareSink?.success(path) ?: run { pendingSharedFiles.add(path) }
         // The share has been handled: clear the intent so an engine
         // re-creation (e.g. process restore) doesn't import the same
         // file a second time.
@@ -287,7 +325,7 @@ class MainActivity : FlutterActivity() {
         setIntent(Intent(Intent.ACTION_MAIN))
     }
 
-    private fun copySharedPdfToCache(uri: Uri): String {
+    private fun copySharedFileToCache(uri: Uri): String {
         // Preserve the sender's filename (e.g. from WhatsApp) so the
         // library shows the real map name instead of "shared_<millis>".
         // Only the DISPLAY_NAME column is requested, not all columns.
@@ -301,16 +339,33 @@ class MainActivity : FlutterActivity() {
             val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
             if (idx >= 0 && c.moveToFirst()) c.getString(idx) else null
         }
-        val base = displayName
+        val rawName = displayName
             ?.takeIf { it.isNotBlank() }
             ?.replace(Regex("[/\\\\]"), "_")
-            ?.let { if (it.endsWith(".pdf", ignoreCase = true)) it else "$it.pdf" }
-            ?: "shared_${System.currentTimeMillis()}.pdf"
+        val mime = contentResolver.getType(uri)?.lowercase()
+        val isDxf = rawName?.endsWith(".dxf", ignoreCase = true) == true ||
+            (mime != null && mime.contains("dxf")) ||
+            uri.path?.endsWith(".dxf", ignoreCase = true) == true
+        val defaultExt = if (isDxf) ".dxf" else ".pdf"
+        val base = if (rawName != null) {
+            if (rawName.endsWith(".pdf", ignoreCase = true) ||
+                rawName.endsWith(".dxf", ignoreCase = true)
+            ) {
+                rawName
+            } else {
+                "$rawName$defaultExt"
+            }
+        } else {
+            "shared_${System.currentTimeMillis()}$defaultExt"
+        }
+        val dot = base.lastIndexOf('.')
+        val stem = if (dot > 0) base.substring(0, dot) else base
+        val ext = if (dot > 0) base.substring(dot) else defaultExt
         // Avoid overwriting a previous share with the same name.
         var dest = File(cacheDir, base)
         var n = 1
         while (dest.exists()) {
-            dest = File(cacheDir, "${base.removeSuffix(".pdf")} (${n++}).pdf")
+            dest = File(cacheDir, "$stem (${n++})$ext")
         }
         try {
             contentResolver.openInputStream(uri)?.use { input ->

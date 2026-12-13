@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:patok/src/dxf/dxf_model.dart';
 import 'package:patok/src/dxf/dxf_parser.dart';
@@ -844,5 +846,376 @@ LINE
 '''));
     expect(doc.entities, hasLength(1));
     expect(doc.entities.single, isA<DxfLine>());
+  });
+
+  group('edge cases and hardened rules', () {
+    test('rejects Binary DXF in parseDxf and dxfFileLines', () async {
+      const sentinel = 'AutoCAD Binary DXF\r\n\x1a\x00';
+      expect(() => parseDxf(sentinel), throwsFormatException);
+
+      final dir = Directory.systemTemp.createTempSync('patok-bin-dxf-');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final file = File('${dir.path}/bin.dxf');
+      await file.writeAsBytes([
+        ...'AutoCAD Binary DXF'.codeUnits,
+        0x0d,
+        0x0a,
+        0x1a,
+        0x00,
+        0x01,
+        0x02,
+      ]);
+      expect(() => dxfFileLines(file).toList(), throwsFormatException);
+    });
+
+    test('filters Paper Space (67 = 1) LINE and POLYLINE without leaking VERTEX',
+        () {
+      final doc = parseDxf(_entities('''
+0
+LINE
+8
+PIT
+67
+1
+10
+0.0
+20
+0.0
+11
+5.0
+21
+5.0
+0
+POLYLINE
+8
+PIT
+67
+1
+70
+1
+0
+VERTEX
+10
+1.0
+20
+1.0
+0
+VERTEX
+10
+2.0
+20
+2.0
+0
+SEQEND
+0
+LINE
+8
+PIT
+67
+0
+10
+10.0
+20
+20.0
+11
+30.0
+21
+40.0
+'''));
+      expect(doc.entities, hasLength(1));
+      final line = doc.entities.single as DxfLine;
+      expect(line.a.x, 10.0);
+      expect(line.a.y, 20.0);
+      expect(line.b.x, 30.0);
+      expect(line.b.y, 40.0);
+    });
+
+    test('skips polyface mesh face records (70 = 128)', () {
+      final doc = parseDxf(_entities('''
+0
+POLYLINE
+8
+PIT
+70
+64
+0
+VERTEX
+10
+0.0
+20
+0.0
+70
+192
+0
+VERTEX
+10
+10.0
+20
+0.0
+70
+192
+0
+VERTEX
+10
+999.0
+20
+999.0
+70
+128
+0
+SEQEND
+'''));
+      final pl = doc.entities.single as DxfPolyline;
+      expect(pl.vertices, hasLength(2));
+      expect(pl.vertices[0].x, 0.0);
+      expect(pl.vertices[1].x, 10.0);
+    });
+
+    test('marks frozen layers (70 & 1) as off', () {
+      final doc = parseDxf('''
+$_header
+0
+SECTION
+2
+TABLES
+0
+TABLE
+2
+LAYER
+0
+LAYER
+2
+FROZEN
+62
+3
+70
+1
+0
+ENDTAB
+0
+ENDSEC
+0
+SECTION
+2
+ENTITIES
+0
+LINE
+8
+FROZEN
+10
+0.0
+20
+0.0
+11
+1.0
+21
+1.0
+0
+ENDSEC
+0
+EOF
+''');
+      expect(doc.layers['FROZEN']!.colorIndex, 3);
+      expect(doc.layers['FROZEN']!.off, isTrue);
+    });
+
+    test('TEXT uses alignment point (11, 21) and case-insensitive %% escapes',
+        () {
+      final doc = parseDxf(_entities('''
+0
+TEXT
+8
+PIT
+10
+0.0
+20
+0.0
+11
+55.0
+21
+66.0
+72
+1
+40
+2.5
+50
+15.0
+1
+10%%D 5%%P1 %%C20
+'''));
+      final t = doc.entities.single as DxfText;
+      expect(t.position.x, 55.0);
+      expect(t.position.y, 66.0);
+      expect(t.rotationDeg, 15.0);
+      expect(t.text, '10° 5±1 ø20');
+    });
+
+    test('MTEXT concatenates 3 before 1, strips \\pxql;, and reads dir vector',
+        () {
+      final doc = parseDxf(_entities('''
+0
+MTEXT
+8
+PIT
+10
+1.0
+20
+2.0
+11
+0.0
+21
+1.0
+40
+2.0
+3
+\\pxql;Line1
+3
+\\PLine2
+1
+End
+'''));
+      final t = doc.entities.single as DxfText;
+      expect(t.text, 'Line1\nLine2End');
+      expect(t.rotationDeg, closeTo(90.0, 1e-9));
+    });
+
+    test('HATCH expands polyline bulges and CW edge-arcs (73 = 0)', () {
+      final doc = parseDxf(_entities('''
+0
+HATCH
+8
+PIT
+91
+2
+92
+2
+72
+1
+73
+1
+93
+2
+10
+0.0
+20
+0.0
+42
+1.0
+10
+10.0
+20
+0.0
+42
+0.0
+92
+0
+93
+1
+72
+2
+10
+0.0
+20
+0.0
+40
+10.0
+50
+0.0
+51
+90.0
+73
+0
+'''));
+      final hatch = doc.entities.single as DxfHatch;
+      expect(hatch.loops, hasLength(2));
+      expect(hatch.loops[0].length, greaterThan(4));
+      expect(hatch.loops[0].any((p) => p.y < -4.0), isTrue);
+      // CW sweep from 0° to 90° goes via 270° (y = -10) and 180° (x = -10).
+      expect(hatch.loops[1].any((p) => p.y < -9.0), isTrue);
+    });
+
+    test('SPLINE with closed flag (70 = 1) produces closed polyline', () {
+      final doc = parseDxf(_entities('''
+0
+SPLINE
+8
+PIT
+70
+1
+10
+0.0
+20
+0.0
+10
+10.0
+20
+0.0
+10
+5.0
+20
+10.0
+'''));
+      final pl = doc.entities.single as DxfPolyline;
+      expect(pl.closed, isTrue);
+      expect(pl.vertices, hasLength(3));
+    });
+
+    test('INSERT looks up block names case-insensitively', () {
+      final doc = parseDxf('''
+$_header
+0
+SECTION
+2
+BLOCKS
+0
+BLOCK
+2
+MyBlock
+0
+POINT
+8
+0
+10
+5.0
+20
+6.0
+0
+ENDBLK
+0
+ENDSEC
+0
+SECTION
+2
+ENTITIES
+0
+INSERT
+8
+PIT
+2
+MYBLOCK
+10
+10.0
+20
+20.0
+0
+ENDSEC
+0
+EOF
+''');
+      final pt = doc.entities.single as DxfPointEntity;
+      expect(pt.layer, 'PIT');
+      expect(pt.position.x, 15.0);
+      expect(pt.position.y, 26.0);
+    });
+
+    test('aciToArgb covers full 0..255 palette with safe fallback', () {
+      for (var i = 0; i < 256; i++) {
+        expect((aciToArgb(i) >>> 24) & 0xFF, 0xFF);
+      }
+      expect(aciToArgb(1), 0xFFFF0000);
+      expect(aciToArgb(30), isNot(0xFFFFFFFF));
+      expect(aciToArgb(-1), 0xFFFFFFFF);
+      expect(aciToArgb(999), 0xFFFFFFFF);
+    });
   });
 }

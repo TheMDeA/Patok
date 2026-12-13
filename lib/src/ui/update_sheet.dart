@@ -1,6 +1,6 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
 import '../theme.dart';
@@ -33,6 +33,8 @@ class _UpdateSheetState extends State<_UpdateSheet> {
   String? _currentVersion;
   bool _cached = false;
   bool _cancelled = false;
+  VoidCallback? _cancelNow;
+  String? _errorMessage;
 
   @override
   void initState() {
@@ -47,13 +49,25 @@ class _UpdateSheetState extends State<_UpdateSheet> {
     });
   }
 
+  @override
+  void dispose() {
+    _cancelled = true;
+    _cancelNow?.call();
+    super.dispose();
+  }
+
   Future<void> _download() async {
     HapticFeedback.mediumImpact();
     _cancelled = false;
+    setState(() => _errorMessage = null);
     try {
       final cached = await isApkCached(widget.info.version);
+      if (!mounted) return;
       if (cached) {
-        setState(() => _phase = _Phase.installing);
+        setState(() {
+          _cached = true;
+          _phase = _Phase.installing;
+        });
       } else {
         setState(() {
           _phase = _Phase.downloading;
@@ -64,6 +78,15 @@ class _UpdateSheetState extends State<_UpdateSheet> {
         widget.info.apkUrl,
         version: widget.info.version,
         isCancelled: () => _cancelled,
+        onCancelReady: (cancel) => _cancelNow = cancel,
+        onInstalling: () {
+          if (mounted) {
+            setState(() {
+              _cached = true;
+              _phase = _Phase.installing;
+            });
+          }
+        },
         onProgress: (p) {
           if (!mounted) return;
           setState(() {
@@ -79,10 +102,6 @@ class _UpdateSheetState extends State<_UpdateSheet> {
       if (mounted) Navigator.of(context).pop();
     } catch (e) {
       if (!mounted) return;
-      setState(() => _phase = _Phase.idle);
-      // Not every failure is a failure: a cancelled download, a
-      // dismissed installer, and the unknown-sources trip to Settings
-      // are all user choices, not errors.
       final message = switch (e) {
         DownloadCancelled() => 'Download cancelled.',
         PlatformException(code: 'INSTALL_CANCELLED') =>
@@ -91,9 +110,12 @@ class _UpdateSheetState extends State<_UpdateSheet> {
           "Turn on 'Allow from this source' for Patok in Settings, then try again.",
         _ => 'Update failed: ${_friendlyError(e)}',
       };
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(message)),
-      );
+      setState(() {
+        _phase = _Phase.idle;
+        _errorMessage = message;
+      });
+    } finally {
+      _cancelNow = null;
     }
   }
 
@@ -208,13 +230,32 @@ class _UpdateSheetState extends State<_UpdateSheet> {
                     ),
                   ),
                 ],
+                if (_errorMessage != null) ...[
+                  const SizedBox(height: 12),
+                  Container(
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: Colors.red.withValues(alpha: 0.14),
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(
+                        color: Colors.redAccent.withValues(alpha: 0.45),
+                      ),
+                    ),
+                    child: Text(
+                      _errorMessage!,
+                      style: textTheme.bodySmall?.copyWith(
+                        color: Colors.redAccent[100],
+                      ),
+                    ),
+                  ),
+                ],
                 const SizedBox(height: 16),
                 SizedBox(
                   width: double.infinity,
                   child: FilledButton(
                     style: FilledButton.styleFrom(
                       backgroundColor: PatokTheme.accent,
-                      foregroundColor: Colors.white,
+                      foregroundColor: Colors.black,
                     ),
                     onPressed:
                         _phase == _Phase.idle ? _download : null,
@@ -237,7 +278,10 @@ class _UpdateSheetState extends State<_UpdateSheet> {
                     child: TextButton(
                       onPressed: _cancelled
                           ? null
-                          : () => setState(() => _cancelled = true),
+                          : () {
+                              setState(() => _cancelled = true);
+                              _cancelNow?.call();
+                            },
                       child: Text(
                           _cancelled ? 'Cancelling…' : 'Cancel download'),
                     ),

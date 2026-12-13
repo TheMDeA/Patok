@@ -47,23 +47,49 @@ const _releasesUrl =
 
 const _updateChannel = MethodChannel('patok/update');
 
-/// Numeric version comparison: "1.0.10" > "1.0.9". Non-numeric suffixes
-/// (e.g. "+3" build metadata) are ignored.
+/// Numeric SemVer comparison: "1.0.10" > "1.0.9", stable "1.1.0" >
+/// pre-release "1.1.0-beta.1". Build metadata ("+3") is ignored.
 bool isNewerVersion(String latest, String current) {
-  List<int> parts(String v) => v
-      .split('+')
-      .first
-      .split('.')
-      .map((p) => int.tryParse(p.replaceAll(RegExp(r'[^0-9]'), '')) ?? 0)
-      .toList();
-  final l = parts(latest);
-  final c = parts(current);
-  for (var i = 0; i < l.length || i < c.length; i++) {
-    final lv = i < l.length ? l[i] : 0;
-    final cv = i < c.length ? c[i] : 0;
+  (List<int>, List<String>?) parse(String v) {
+    final noBuild =
+        v.trim().replaceFirst(RegExp(r'^[vV]'), '').split('+').first;
+    final dash = noBuild.indexOf('-');
+    final coreStr = dash >= 0 ? noBuild.substring(0, dash) : noBuild;
+    final preStr = dash >= 0 ? noBuild.substring(dash + 1) : null;
+    final core = coreStr
+        .split('.')
+        .map((p) => int.tryParse(p.replaceAll(RegExp(r'[^0-9]'), '')) ?? 0)
+        .toList();
+    final pre =
+        (preStr != null && preStr.isNotEmpty) ? preStr.split('.') : null;
+    return (core, pre);
+  }
+
+  final (lc, lPre) = parse(latest);
+  final (cc, cPre) = parse(current);
+  for (var i = 0; i < lc.length || i < cc.length; i++) {
+    final lv = i < lc.length ? lc[i] : 0;
+    final cv = i < cc.length ? cc[i] : 0;
     if (lv != cv) return lv > cv;
   }
-  return false;
+  if (lPre == null && cPre == null) return false;
+  if (lPre == null) return true;
+  if (cPre == null) return false;
+  for (var i = 0; i < lPre.length && i < cPre.length; i++) {
+    final li = int.tryParse(lPre[i]);
+    final ci = int.tryParse(cPre[i]);
+    if (li != null && ci != null) {
+      if (li != ci) return li > ci;
+    } else if (li != null) {
+      return false;
+    } else if (ci != null) {
+      return true;
+    } else {
+      final cmp = lPre[i].compareTo(cPre[i]);
+      if (cmp != 0) return cmp > 0;
+    }
+  }
+  return lPre.length > cPre.length;
 }
 
 /// Returns the installed app version, e.g. "1.0.2".
@@ -131,7 +157,50 @@ class DownloadProgress {
 /// File handle for the cached APK of [version]. The file may not exist yet.
 Future<File> _apkFile(String version) async {
   final dir = await getTemporaryDirectory();
-  return File('${dir.path}/patok-$version.apk');
+  final safe = version.replaceAll(RegExp(r'[^0-9A-Za-z._-]'), '_');
+  return File('${dir.path}/patok-$safe.apk');
+}
+
+/// Removes cached update APKs and `.part` files other than [keepVersion].
+Future<void> pruneOldApks({String? keepVersion}) async {
+  try {
+    final dir = await getTemporaryDirectory();
+    final safeKeep = keepVersion?.replaceAll(RegExp(r'[^0-9A-Za-z._-]'), '_');
+    final keepApk = safeKeep == null ? null : 'patok-$safeKeep.apk';
+    final keepPart = safeKeep == null ? null : 'patok-$safeKeep.apk.part';
+    await for (final entity in dir.list()) {
+      if (entity is! File) continue;
+      final name = entity.path.split(Platform.pathSeparator).last;
+      final isPatokApk = name.startsWith('patok-') &&
+          (name.endsWith('.apk') || name.endsWith('.apk.part'));
+      if (!isPatokApk) continue;
+      if (name == keepApk || name == keepPart) continue;
+      try {
+        await entity.delete();
+      } catch (_) {}
+    }
+  } catch (_) {}
+}
+
+/// Total bytes of cached update APKs / `.part` files in the temp directory.
+Future<int> cachedUpdateBytes() async {
+  try {
+    final dir = await getTemporaryDirectory();
+    var total = 0;
+    await for (final entity in dir.list()) {
+      if (entity is! File) continue;
+      final name = entity.path.split(Platform.pathSeparator).last;
+      if (name.startsWith('patok-') &&
+          (name.endsWith('.apk') || name.endsWith('.apk.part'))) {
+        try {
+          total += await entity.length();
+        } catch (_) {}
+      }
+    }
+    return total;
+  } catch (_) {
+    return 0;
+  }
 }
 
 /// True when a complete APK for [version] is already cached — e.g. the
@@ -190,45 +259,85 @@ Future<bool> _looksLikeApk(File file) async {
 /// from zero. Falls back to a fresh download when the server ignores the
 /// range request.
 ///
-/// [isCancelled] is polled between chunks: when it returns true the
-/// download stops with [DownloadCancelled] and the `.part` file is kept
-/// for a later resume. The body stream times out after 30 s without a
-/// chunk, so a stalled connection doesn't hang forever.
+/// [isCancelled] is polled between chunks and [onCancelReady] receives an
+/// immediate-abort callback that terminates stalled streams without waiting
+/// for the 30 s inactivity timeout.
 Future<void> downloadApk(
   String apkUrl,
   String version, {
   required void Function(DownloadProgress progress) onProgress,
   bool Function()? isCancelled,
+  void Function(void Function() cancelNow)? onCancelReady,
   @visibleForTesting http.Client? client,
 }) async {
   final owned = client == null;
   client ??= http.Client();
+  var aborted = false;
+  Completer<void>? activeDone;
+  StreamSubscription<List<int>>? activeSub;
+
+  void cancelNow() {
+    aborted = true;
+    activeSub?.cancel();
+    if (owned) client!.close();
+    if (activeDone != null && !activeDone.isCompleted) {
+      activeDone.completeError(const DownloadCancelled());
+    }
+  }
+
+  onCancelReady?.call(cancelNow);
+
   try {
     final file = await _apkFile(version);
     final part = File('${file.path}.part');
     var resumeFrom = await part.exists() ? await part.length() : 0;
 
-    http.StreamedResponse res = await _sendDownload(client, apkUrl,
-        resumeFrom: resumeFrom);
+    Future<http.StreamedResponse> sendChecked(int offset) async {
+      try {
+        return await _sendDownload(client!, apkUrl, resumeFrom: offset);
+      } catch (_) {
+        if (aborted || isCancelled?.call() == true) {
+          throw const DownloadCancelled();
+        }
+        rethrow;
+      }
+    }
+
+    http.StreamedResponse res = await sendChecked(resumeFrom);
+    Future<void> abortStream(http.StreamedResponse r) =>
+        r.stream.listen((_) {}).cancel().catchError((_) {});
+
+    if (aborted || isCancelled?.call() == true) {
+      await abortStream(res);
+      throw const DownloadCancelled();
+    }
 
     if (res.statusCode == 416 && resumeFrom > 0) {
-      // Range not satisfiable (stale part file): start over once.
+      // Range not satisfiable (stale part file): abort and start over once.
+      await abortStream(res);
       await part.delete();
       resumeFrom = 0;
-      res = await _sendDownload(client, apkUrl, resumeFrom: 0);
+      res = await sendChecked(0);
     } else if (res.statusCode == 206 && resumeFrom > 0) {
-      // Server resumed from a different offset than asked: the part file
-      // doesn't match this stream, so discard it and start over.
+      // Server resumed from a different offset than asked (or omitted
+      // Content-Range): discard partial file and start over.
       final start = _rangeStart(res);
-      if (start != null && start != resumeFrom) {
+      if (start != resumeFrom) {
+        await abortStream(res);
         await part.delete();
         resumeFrom = 0;
-        res = await _sendDownload(client, apkUrl, resumeFrom: 0);
+        res = await sendChecked(0);
       }
+    }
+
+    if (aborted || isCancelled?.call() == true) {
+      await abortStream(res);
+      throw const DownloadCancelled();
     }
 
     final bool resumed = res.statusCode == 206 && resumeFrom > 0;
     if (res.statusCode != 200 && !resumed) {
+      await abortStream(res);
       throw HttpException('Download returned ${res.statusCode}');
     }
     if (!resumed && resumeFrom > 0) {
@@ -242,39 +351,77 @@ Future<void> downloadApk(
     final sw = Stopwatch()..start();
     var lastReport = DateTime.fromMillisecondsSinceEpoch(0);
     final sink = part.openWrite(mode: resumed ? FileMode.append : FileMode.write);
-    try {
-      await for (final chunk
-          in res.stream.timeout(const Duration(seconds: 30))) {
-        if (isCancelled?.call() == true) throw const DownloadCancelled();
-        sink.add(chunk);
-        received += chunk.length;
-        // Throttle progress callbacks: one per 100 ms is plenty for the
-        // UI, and per-chunk setState was rebuilding the sheet hundreds
-        // of times per second on fast connections.
-        final now = DateTime.now();
-        if (now.difference(lastReport).inMilliseconds >= 100 ||
-            received == total) {
-          lastReport = now;
-          final secs = sw.elapsedMilliseconds / 1000;
-          onProgress(DownloadProgress(
-            fraction: total > 0 ? received / total : -1,
-            // Speed counts only the bytes fetched this time, not the
-            // bytes resumed from a previous attempt.
-            bytesPerSecond: secs > 0 ? (received - resumeFrom) / secs : 0,
-          ));
+    final done = Completer<void>();
+    activeDone = done;
+    Timer? stallTimer;
+
+    void resetStallTimer() {
+      stallTimer?.cancel();
+      stallTimer = Timer(const Duration(seconds: 30), () {
+        activeSub?.cancel();
+        if (!done.isCompleted) {
+          done.completeError(
+              TimeoutException('Download stalled', const Duration(seconds: 30)));
         }
-      }
+      });
+    }
+
+    resetStallTimer();
+    try {
+      activeSub = res.stream.listen(
+        (chunk) {
+          if (aborted || isCancelled?.call() == true) {
+            activeSub?.cancel();
+            if (!done.isCompleted) {
+              done.completeError(const DownloadCancelled());
+            }
+            return;
+          }
+          resetStallTimer();
+          sink.add(chunk);
+          received += chunk.length;
+          // Throttle progress callbacks: one per 100 ms is plenty for the UI.
+          final now = DateTime.now();
+          if (now.difference(lastReport).inMilliseconds >= 100 ||
+              received == total) {
+            lastReport = now;
+            final secs = sw.elapsedMilliseconds / 1000;
+            onProgress(DownloadProgress(
+              fraction: total > 0 ? received / total : -1,
+              bytesPerSecond: secs > 0 ? (received - resumeFrom) / secs : 0,
+            ));
+          }
+        },
+        onError: (Object e, StackTrace st) {
+          if (!done.isCompleted) {
+            done.completeError(
+                aborted ? const DownloadCancelled() : e, st);
+          }
+        },
+        onDone: () {
+          if (!done.isCompleted) done.complete();
+        },
+        cancelOnError: true,
+      );
+      await done.future;
     } finally {
+      stallTimer?.cancel();
+      await activeSub?.cancel();
+      activeSub = null;
+      activeDone = null;
       await sink.close();
     }
-    // The stream ended: verify the download is actually complete before
-    // the .part file is renamed into place, or a truncated APK would be
-    // treated as cached and brick the update loop.
+
+    // Verify completion before renaming into place.
     if (total > 0 && received != total) {
       throw HttpException(
           'Download incomplete: received $received of $total bytes');
     }
+    if (total <= 0 && !await _looksLikeApk(part)) {
+      throw const HttpException('Downloaded APK is incomplete or invalid');
+    }
     await part.rename(file.path);
+    await pruneOldApks(keepVersion: version);
   } finally {
     if (owned) client.close();
   }
@@ -328,16 +475,28 @@ Future<void> downloadAndInstall(
   required String version,
   required void Function(DownloadProgress progress) onProgress,
   bool Function()? isCancelled,
+  void Function(void Function() cancelNow)? onCancelReady,
+  void Function()? onInstalling,
 }) async {
   if (apkUrl.isEmpty) {
     throw StateError(
         'This release has no APK attached, so it cannot be installed from the app.');
   }
   if (!await isApkCached(version)) {
-    await downloadApk(apkUrl, version,
-        onProgress: onProgress, isCancelled: isCancelled);
+    await downloadApk(
+      apkUrl,
+      version,
+      onProgress: onProgress,
+      isCancelled: isCancelled,
+      onCancelReady: onCancelReady,
+    );
   }
-  await installApk(await _apkFile(version));
+  final file = await _apkFile(version);
+  if (!await _looksLikeApk(file)) {
+    throw const HttpException('Downloaded file is not a valid APK');
+  }
+  onInstalling?.call();
+  await installApk(file);
 }
 
 String formatSpeed(double bytesPerSecond) {

@@ -3,6 +3,50 @@
 All notable changes to Patok are documented here. Entries are user-facing
 and concise.
 
+## [1.2.0] - 2026-12-13
+
+### Added
+- GPX and GeoJSON export (copy to clipboard) for saved waypoints and
+  measurements/tracks on the Field screen
+- Crash-safe track checkpointing and partial-track recovery card on the
+  Field screen if recording is interrupted
+- "Open with Patok" Android share and view support for `.dxf` drawings
+  alongside `.pdf` maps
+- Automated `flutter analyze`, `flutter test`, and release-keystore
+  enforcement in the APK build workflow
+
+### Fixed
+- Hardened GeoPDF parsing and georeferencing: rejects encrypted PDFs
+  cleanly, prevents `/Prev` xref cycles, supports hybrid `/XRefStm`
+  files, inherits parent `/MediaBox`/`/CropBox`/`/Rotate`, shifts page
+  origins for `/CropBox`, supports rotated TerraGo `/CTM`, nested
+  `/Registration` arrays, and `/ProjectionType /UT` zone synthesis, and
+  clamps out-of-range UTM formatting
+- Hardened DXF parsing and rendering: rejects Binary DXF files with a
+  clear message, skips Paper Space (`67=1`) entities and polyface mesh
+  face records, respects frozen layers (`70 & 1`), fixes `TEXT`/`MTEXT`
+  alignment, formatting cleanup, and negated MapLibre text rotation,
+  fixes `HATCH` polyline bulges, CW edge-arcs (`73=0`), 3-vertex loops,
+  and hole-preserving splitting, closes closed `SPLINE`s, adds
+  case-insensitive block/layer lookup, and adds the full 256-color ACI
+  palette
+- Hardened map rendering and UI state: serialized overlay and DXF
+  updates with proper DXF z-ordering, tab-visibility tracking, rotated
+  scale-bar and DPI calculations, map-ready gating on jumps,
+  non-overlapping top status layout, safe empty-bounds formatting in Map
+  Info, `coordFormat` validation, and immediate stream abort when
+  cancelling stalled update downloads
+- Hardened Android foreground track service (`ic_stat_track` notification
+  icon, `ServiceCompat.stopForeground`, error guards) and `MainActivity`
+  lifecycle cleanup (`onDestroy`, Android 7+/11+ GNSS callback handling,
+  and `EXTRA_RETURN_RESULT` for APK install)
+
+### Changed
+- Migrated UI imports to `package:material_ui/material_ui.dart`, extracted
+  shared formatters and exporters (`lib/src/formatters.dart`), decomposed
+  map screen components into `lib/src/ui/map/`, updated `README.md`, and
+  expanded unit and widget test coverage
+
 ## [1.1.0] - 2026-11-17
 
 ### Fixed

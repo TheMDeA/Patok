@@ -8,7 +8,7 @@
          permission is needed while the service runs). -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION"/>
-    <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION"/>
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
     <application
         android:label="Patok"
         android:name="${applicationName}"
@@ -52,6 +52,22 @@
                      category, and a filter without it never matches them. -->
                 <category android:name="android.intent.category.BROWSABLE"/>
                 <data android:mimeType="application/pdf"/>
+            </intent-filter>
+            <!-- "Open with Patok": import a DXF drawing shared from another app. -->
+            <intent-filter>
+                <action android:name="android.intent.action.SEND"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <data android:mimeType="application/dxf"/>
+                <data android:mimeType="image/vnd.dxf"/>
+                <data android:mimeType="application/x-dxf"/>
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <category android:name="android.intent.category.BROWSABLE"/>
+                <data android:mimeType="application/dxf"/>
+                <data android:mimeType="image/vnd.dxf"/>
+                <data android:mimeType="application/x-dxf"/>
             </intent-filter>
         </activity>
         <!-- Foreground service keeping GPS track recording alive while the

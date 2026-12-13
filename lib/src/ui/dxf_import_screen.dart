@@ -1,12 +1,17 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
 import '../dxf/dxf_crs.dart';
 import '../dxf/dxf_import.dart';
 import '../dxf/dxf_model.dart';
 import 'app_scope.dart';
+
+double? _parseLocaleDouble(String raw) {
+  final v = double.tryParse(raw.trim().replaceAll(',', '.'));
+  return v != null && v.isFinite ? v : null;
+}
 
 /// One reference point of a new local grid: local E/N plus the
 /// real-world position (set via GPS, map pick, or typed lat/lon).
@@ -17,13 +22,15 @@ class DxfRefPoint {
   double? lat;
 
   bool get hasLocal =>
-      double.tryParse(easting) != null && double.tryParse(northing) != null;
-  bool get hasReal => lon != null && lat != null;
+      _parseLocaleDouble(easting) != null &&
+      _parseLocaleDouble(northing) != null;
+  bool get hasReal =>
+      lon != null && lon!.isFinite && lat != null && lat!.isFinite;
   bool get complete => hasLocal && hasReal;
 }
 
 /// Mutable state for the DXF import flow. Owned by the caller
-/// (LibraryScreen) so it survives the pop/re-push around map picking.
+/// (LibraryScreen / HomeScreen) so it survives the pop/re-push around map picking.
 class DxfImportFlow {
   DxfParseResult? parsed;
   String name = '';
@@ -32,17 +39,14 @@ class DxfImportFlow {
   int utmZone = 50;
   bool utmSouth = true;
 
-  /// True once the user has picked a UTM zone/hemisphere this session, so
-  /// a screen re-push (e.g. after a map pick) doesn't reset the zone to
-  /// the remembered default.
+  /// True once the user has picked a UTM zone/hemisphere this session.
   bool utmConfigured = false;
   DxfLocalGrid? selectedGrid;
 
   String gridName = '';
   final List<DxfRefPoint> refPoints = [DxfRefPoint(), DxfRefPoint()];
 
-  /// Screen state that must survive the pop/re-push around map picking.
-  /// The current step, as an index into _Step.values.
+  /// Screen state preserved across map picking round-trips.
   int stepIndex = 0;
   final List<bool> showLatLon = [false, false];
 
@@ -51,7 +55,6 @@ class DxfImportFlow {
     refPoints[index].lat = lat;
   }
 
-  /// The CRS to import with, or null when the choice is incomplete.
   DxfCrs? get crs {
     if (useUtm) {
       return DxfUtm(zone: utmZone, southernHemisphere: utmSouth);
@@ -61,8 +64,7 @@ class DxfImportFlow {
 }
 
 /// Returned from [DxfImportScreen] when the user asks to pick a
-/// reference-point position on the map. The caller performs the pick,
-/// stores it in the flow, and re-pushes the screen.
+/// reference-point position on the map.
 class DxfPickRequested {
   DxfPickRequested(this.pointIndex, this.prompt);
   final int pointIndex;
@@ -71,37 +73,33 @@ class DxfPickRequested {
 
 enum _Step { pick, summary, crs, newGrid, importing }
 
-/// DXF import flow: pick file -> summary -> coordinate system ->
+/// DXF import flow: pick/shared file -> summary -> coordinate system ->
 /// (new local grid with two reference points) -> import.
-///
-/// Map picking is done by popping with [DxfPickRequested]; the owner
-/// re-pushes this screen with the same [flow] afterwards.
 class DxfImportScreen extends StatefulWidget {
-  const DxfImportScreen({super.key, required this.flow});
+  const DxfImportScreen({super.key, required this.flow, this.sharedPath});
 
   final DxfImportFlow flow;
+
+  /// Optional path of a DXF shared from another app, bypassing the picker.
+  final String? sharedPath;
 
   @override
   State<DxfImportScreen> createState() => _DxfImportScreenState();
 }
 
 class _DxfImportScreenState extends State<DxfImportScreen> {
-  // The current step lives in the flow so it survives the pop/re-push
-  // around map picking.
   _Step get _step => _Step.values[widget.flow.stepIndex];
   set _step(_Step value) => widget.flow.stepIndex = value.index;
 
   String _progress = 'Opening file picker…';
   String? _error;
+  bool _useSharedPath = false;
 
   List<DxfLocalGrid> _grids = [];
   bool _gridsLoading = true;
 
-  // Live-solve preview is debounced: it re-solves (and re-parses the UTM
-  // projection) on every keystroke otherwise.
   Timer? _previewTimer;
 
-  // New-grid form controllers (synced back into the flow).
   final _gridNameCtl = TextEditingController();
   final List<TextEditingController> _eCtls = [
     TextEditingController(),
@@ -127,6 +125,7 @@ class _DxfImportScreenState extends State<DxfImportScreen> {
   void initState() {
     super.initState();
     final flow = widget.flow;
+    _useSharedPath = widget.sharedPath != null && flow.parsed == null;
     _gridNameCtl.text = flow.gridName;
     _gridNameCtl.addListener(() => flow.gridName = _gridNameCtl.text);
     for (var i = 0; i < 2; i++) {
@@ -144,25 +143,20 @@ class _DxfImportScreenState extends State<DxfImportScreen> {
       if (rp.lat != null) _latCtls[i].text = rp.lat.toString();
       if (rp.lon != null) _lonCtls[i].text = rp.lon.toString();
       _latCtls[i].addListener(() {
-        rp.lat = double.tryParse(_latCtls[i].text);
+        rp.lat = _parseLocaleDouble(_latCtls[i].text);
         _scheduleGridPreview();
       });
       _lonCtls[i].addListener(() {
-        rp.lon = double.tryParse(_lonCtls[i].text);
+        rp.lon = _parseLocaleDouble(_lonCtls[i].text);
         _scheduleGridPreview();
       });
     }
-    // Restore remembered UTM defaults once per session, not on every
-    // re-push: a map pick pops and re-pushes this screen, and the zone
-    // the user changed this session must survive that round-trip.
     final scope = AppScope.of(context);
     if (!flow.utmConfigured) {
       flow.utmZone = scope.settings.lastDxfUtmZone;
       flow.utmSouth = scope.settings.lastDxfUtmSouth;
     }
     _loadGrids();
-    // Start the picker right away, unless we're returning from a map pick
-    // (parsed is already set) — in that case keep the step we were on.
     if (flow.parsed == null) {
       Future.microtask(_pickFile);
     } else if (flow.stepIndex == _Step.pick.index) {
@@ -171,6 +165,10 @@ class _DxfImportScreenState extends State<DxfImportScreen> {
         flow.name = flow.parsed!.fileName
             .replaceAll(RegExp(r'\.dxf$', caseSensitive: false), '');
       }
+    } else if (_step == _Step.newGrid) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _updateGridPreview();
+      });
     }
   }
 
@@ -180,7 +178,6 @@ class _DxfImportScreenState extends State<DxfImportScreen> {
     setState(() {
       _grids = grids;
       _gridsLoading = false;
-      // Preselect a grid that survived the round-trip.
       final sel = widget.flow.selectedGrid;
       if (sel != null) {
         final match = grids.where((g) => g.name == sel.name).toList();
@@ -205,24 +202,35 @@ class _DxfImportScreenState extends State<DxfImportScreen> {
   }
 
   Future<void> _pickFile() async {
+    if (!mounted) return;
     setState(() {
       _step = _Step.pick;
       _error = null;
-      _progress = 'Opening file picker…';
+      _progress = _useSharedPath
+          ? 'Reading shared DXF…'
+          : 'Opening file picker…';
     });
     try {
       final svc = AppScope.of(context).importService;
-      final parsed = await svc.pickAndParseDxf((msg) {
-        if (mounted) setState(() => _progress = msg);
-      });
+      final DxfParseResult? parsed;
+      if (_useSharedPath && widget.sharedPath != null) {
+        parsed = await svc.parseDxfAtPath(widget.sharedPath!, (msg) {
+          if (mounted) setState(() => _progress = msg);
+        });
+      } else {
+        parsed = await svc.pickAndParseDxf((msg) {
+          if (mounted) setState(() => _progress = msg);
+        });
+      }
+      if (!mounted) return;
       if (parsed == null) {
-        if (mounted) Navigator.pop(context); // cancelled
+        Navigator.pop(context); // cancelled
         return;
       }
       widget.flow.parsed = parsed;
       widget.flow.name = parsed.fileName
           .replaceAll(RegExp(r'\.dxf$', caseSensitive: false), '');
-      if (mounted) setState(() => _step = _Step.summary);
+      setState(() => _step = _Step.summary);
     } catch (e) {
       if (mounted) {
         setState(() {
@@ -232,10 +240,13 @@ class _DxfImportScreenState extends State<DxfImportScreen> {
     }
   }
 
+  void _retryPick() {
+    setState(() => _useSharedPath = false);
+    _pickFile();
+  }
+
   // ------------------------------------------------------------ grid form
 
-  /// Debounced live-solve preview: each keystroke reschedules it instead
-  /// of re-solving immediately.
   void _scheduleGridPreview() {
     _previewTimer?.cancel();
     _previewTimer = Timer(const Duration(milliseconds: 300), () {
@@ -243,22 +254,20 @@ class _DxfImportScreenState extends State<DxfImportScreen> {
     });
   }
 
-  /// Latitude/longitude range problem in the reference points, if any.
   String? _refPointRangeError() {
     for (var i = 0; i < 2; i++) {
       final p = widget.flow.refPoints[i];
-      if (p.lat != null && (p.lat! < -90 || p.lat! > 90)) {
+      if (p.lat != null && (!p.lat!.isFinite || p.lat! < -90 || p.lat! > 90)) {
         return 'Point ${i + 1}: latitude must be between -90 and 90.';
       }
-      if (p.lon != null && (p.lon! < -180 || p.lon! > 180)) {
+      if (p.lon != null &&
+          (!p.lon!.isFinite || p.lon! < -180 || p.lon! > 180)) {
         return 'Point ${i + 1}: longitude must be between -180 and 180.';
       }
     }
     return null;
   }
 
-  /// Live solve preview: shows scale/rotation once both points are
-  /// complete, or the reason they don't solve.
   void _updateGridPreview() {
     final flow = widget.flow;
     if (_step != _Step.newGrid) return;
@@ -291,12 +300,12 @@ class _DxfImportScreenState extends State<DxfImportScreen> {
       name: flow.gridName.trim().isEmpty ? 'Local grid' : flow.gridName.trim(),
       zone: utmZoneFor(lon),
       southernHemisphere: ((a.lat! + b.lat!) / 2) < 0,
-      e1: double.parse(a.easting),
-      n1: double.parse(a.northing),
+      e1: _parseLocaleDouble(a.easting)!,
+      n1: _parseLocaleDouble(a.northing)!,
       lon1: a.lon!,
       lat1: a.lat!,
-      e2: double.parse(b.easting),
-      n2: double.parse(b.northing),
+      e2: _parseLocaleDouble(b.easting)!,
+      n2: _parseLocaleDouble(b.northing)!,
       lon2: b.lon!,
       lat2: b.lat!,
     );
@@ -345,7 +354,6 @@ class _DxfImportScreenState extends State<DxfImportScreen> {
       return;
     }
     if (!mounted) return;
-    // A same-name grid already exists: confirm before overwriting it.
     if (grids.any((g) => g.name == grid.name)) {
       final overwrite = await showDialog<bool>(
         context: context,
@@ -397,6 +405,26 @@ class _DxfImportScreenState extends State<DxfImportScreen> {
     }
   }
 
+  Future<void> _deleteGrid(DxfLocalGrid grid) async {
+    final store = AppScope.of(context).localGrids;
+    final next = _grids.where((g) => g.name != grid.name).toList();
+    try {
+      await store.saveAll(next);
+    } catch (e) {
+      if (mounted) {
+        setState(() => _error = 'Could not delete grid: $e');
+      }
+      return;
+    }
+    if (!mounted) return;
+    setState(() {
+      _grids = next;
+      if (widget.flow.selectedGrid?.name == grid.name) {
+        widget.flow.selectedGrid = null;
+      }
+    });
+  }
+
   Future<void> _useGps(int i) async {
     setState(() => _gpsBusy[i] = true);
     try {
@@ -420,8 +448,6 @@ class _DxfImportScreenState extends State<DxfImportScreen> {
   }
 
   void _pickOnMap(int i) {
-    // The owner (LibraryScreen) pops this screen, runs the map pick on
-    // the Map tab, then re-pushes with the same flow.
     Navigator.pop(
       context,
       DxfPickRequested(i, 'Pick reference point ${i + 1}'),
@@ -443,14 +469,13 @@ class _DxfImportScreenState extends State<DxfImportScreen> {
       final imp = await scope.importService.commitDxfImport(
         parsed: flow.parsed!,
         crs: crs,
-        name: flow.name.trim().isEmpty ? flow.parsed!.fileName : flow.name.trim(),
+        name:
+            flow.name.trim().isEmpty ? flow.parsed!.fileName : flow.name.trim(),
         onProgress: (msg) {
           if (mounted) setState(() => _progress = msg);
         },
       );
       if (crs is DxfUtm) {
-        // Remember the zone separately: a prefs failure must not report
-        // an import that already succeeded as failed.
         try {
           await scope.settings.setLastDxfUtm(crs.zone, crs.southernHemisphere);
         } catch (_) {}
@@ -470,54 +495,74 @@ class _DxfImportScreenState extends State<DxfImportScreen> {
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(title: const Text('Import DXF')),
-      body: _error != null && _step != _Step.crs && _step != _Step.newGrid
-          ? _ErrorView(message: _error!, onRetry: _pickFile)
-          : switch (_step) {
-              _Step.pick => _ProgressView(message: _progress),
-              _Step.summary => _SummaryStep(
-                  flow: widget.flow,
-                  onNext: () => setState(() => _step = _Step.crs),
-                  onRename: (v) => widget.flow.name = v,
-                ),
-              _Step.crs => _CrsStep(
-                  flow: widget.flow,
-                  grids: _grids,
-                  gridsLoading: _gridsLoading,
-                  error: _error,
-                  onChanged: () => setState(() => _error = null),
-                  onNewGrid: () {
-                    setState(() {
-                      _gridError = null;
-                      _gridPreview = null;
-                      _step = _Step.newGrid;
-                    });
-                    _updateGridPreview();
-                  },
-                  onImport: _doImport,
-                ),
-              _Step.newGrid => _NewGridStep(
-                  flow: widget.flow,
-                  gridNameCtl: _gridNameCtl,
-                  eCtls: _eCtls,
-                  nCtls: _nCtls,
-                  latCtls: _latCtls,
-                  lonCtls: _lonCtls,
-                  showLatLon: widget.flow.showLatLon,
-                  gpsBusy: _gpsBusy,
-                  error: _gridError,
-                  preview: _gridPreview,
-                  onToggleLatLon: (i) => setState(
-                      () => widget.flow.showLatLon[i] =
-                          !widget.flow.showLatLon[i]),
-                  onGps: _useGps,
-                  onPickMap: _pickOnMap,
-                  onBack: () => setState(() => _step = _Step.crs),
-                  onSave: _saveGrid,
-                ),
-              _Step.importing => _ProgressView(message: _progress),
-            },
+    final canPopDirect =
+        _error != null || _step == _Step.pick || _step == _Step.summary;
+    return PopScope(
+      canPop: canPopDirect,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) return;
+        if (_step == _Step.newGrid) {
+          setState(() {
+            _gridError = null;
+            _step = _Step.crs;
+          });
+        } else if (_step == _Step.crs) {
+          setState(() {
+            _error = null;
+            _step = _Step.summary;
+          });
+        }
+      },
+      child: Scaffold(
+        appBar: AppBar(title: const Text('Import DXF')),
+        body: _error != null && _step != _Step.crs && _step != _Step.newGrid
+            ? _ErrorView(message: _error!, onRetry: _retryPick)
+            : switch (_step) {
+                _Step.pick => _ProgressView(message: _progress),
+                _Step.summary => _SummaryStep(
+                    flow: widget.flow,
+                    onNext: () => setState(() => _step = _Step.crs),
+                    onRename: (v) => widget.flow.name = v,
+                  ),
+                _Step.crs => _CrsStep(
+                    flow: widget.flow,
+                    grids: _grids,
+                    gridsLoading: _gridsLoading,
+                    error: _error,
+                    onChanged: () => setState(() => _error = null),
+                    onNewGrid: () {
+                      setState(() {
+                        _gridError = null;
+                        _gridPreview = null;
+                        _step = _Step.newGrid;
+                      });
+                      _updateGridPreview();
+                    },
+                    onDeleteGrid: _deleteGrid,
+                    onImport: _doImport,
+                  ),
+                _Step.newGrid => _NewGridStep(
+                    flow: widget.flow,
+                    gridNameCtl: _gridNameCtl,
+                    eCtls: _eCtls,
+                    nCtls: _nCtls,
+                    latCtls: _latCtls,
+                    lonCtls: _lonCtls,
+                    showLatLon: widget.flow.showLatLon,
+                    gpsBusy: _gpsBusy,
+                    error: _gridError,
+                    preview: _gridPreview,
+                    onToggleLatLon: (i) => setState(
+                        () => widget.flow.showLatLon[i] =
+                            !widget.flow.showLatLon[i]),
+                    onGps: _useGps,
+                    onPickMap: _pickOnMap,
+                    onBack: () => setState(() => _step = _Step.crs),
+                    onSave: _saveGrid,
+                  ),
+                _Step.importing => _ProgressView(message: _progress),
+              },
+      ),
     );
   }
 }
@@ -603,96 +648,102 @@ class _SummaryStep extends StatelessWidget {
       };
       counts[k] = (counts[k] ?? 0) + 1;
     }
-    final b = doc.bounds; // [minX, minY, maxX, maxY] native
-    return Padding(
-      padding: const EdgeInsets.all(16),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          TextFormField(
-            initialValue: flow.name,
-            decoration: const InputDecoration(
-              labelText: 'Drawing name',
-              border: OutlineInputBorder(),
-            ),
-            onChanged: onRename,
-          ),
-          const SizedBox(height: 16),
-          Text('Contents', style: Theme.of(context).textTheme.titleMedium),
-          const SizedBox(height: 8),
-          Card(
-            child: Padding(
-              padding: const EdgeInsets.all(12),
-              child: Column(
-                children: [
-                  for (final e in counts.entries)
-                    Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 2),
-                      child: Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                        children: [
-                          Text(e.key),
-                          Text('${e.value}',
-                              style: Theme.of(context).textTheme.bodyMedium),
-                        ],
-                      ),
-                    ),
-                  const Divider(),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      const Text('CAD layers'),
-                      Text('${doc.layers.length}'),
-                    ],
+    final b = doc.bounds;
+    return Column(
+      children: [
+        Expanded(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                TextFormField(
+                  initialValue: flow.name,
+                  decoration: const InputDecoration(
+                    labelText: 'Drawing name',
+                    border: OutlineInputBorder(),
                   ),
-                  const SizedBox(height: 4),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      const Text('Native extents'),
-                      Flexible(
-                        child: Text(
-                          b == null
-                              ? '—'
-                              : 'E ${b[0].toStringAsFixed(0)}…${b[2].toStringAsFixed(0)}\n'
-                                  'N ${b[1].toStringAsFixed(0)}…${b[3].toStringAsFixed(0)}',
-                          textAlign: TextAlign.end,
-                          style: Theme.of(context).textTheme.bodySmall,
+                  onChanged: onRename,
+                ),
+                const SizedBox(height: 16),
+                Text('Contents',
+                    style: Theme.of(context).textTheme.titleMedium),
+                const SizedBox(height: 8),
+                Card(
+                  child: Padding(
+                    padding: const EdgeInsets.all(12),
+                    child: Column(
+                      children: [
+                        for (final e in counts.entries)
+                          Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 2),
+                            child: Row(
+                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                              children: [
+                                Text(e.key),
+                                Text('${e.value}',
+                                    style:
+                                        Theme.of(context).textTheme.bodyMedium),
+                              ],
+                            ),
+                          ),
+                        const Divider(),
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            const Text('CAD layers'),
+                            Text('${doc.layers.length}'),
+                          ],
                         ),
-                      ),
-                    ],
+                        const SizedBox(height: 4),
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            const Text('Native extents'),
+                            Flexible(
+                              child: Text(
+                                b == null
+                                    ? '—'
+                                    : 'E ${b[0].toStringAsFixed(0)}…${b[2].toStringAsFixed(0)}\n'
+                                        'N ${b[1].toStringAsFixed(0)}…${b[3].toStringAsFixed(0)}',
+                                textAlign: TextAlign.end,
+                                style: Theme.of(context).textTheme.bodySmall,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
                   ),
-                ],
+                ),
+              ],
+            ),
+          ),
+        ),
+        SafeArea(
+          top: false,
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: SizedBox(
+              width: double.infinity,
+              child: FilledButton.icon(
+                onPressed: onNext,
+                icon: const Icon(Icons.arrow_forward),
+                label: const Text('Choose coordinate system'),
               ),
             ),
           ),
-          const Spacer(),
-          SizedBox(
-            width: double.infinity,
-            child: FilledButton.icon(
-              onPressed: onNext,
-              icon: const Icon(Icons.arrow_forward),
-              label: const Text('Choose coordinate system'),
-            ),
-          ),
-        ],
-      ),
+        ),
+      ],
     );
   }
 }
 
-/// True when the drawing's native coords sit outside any plausible UTM
-/// range for the chosen hemisphere: almost certainly a local grid being
-/// imported as UTM, which would land it in the wrong place.
+/// True when the drawing's native coords sit outside plausible UTM range.
 bool _looksNonUtm(DxfImportFlow flow) {
-  final b = flow.parsed?.doc.bounds; // [minX, minY, maxX, maxY]
-  if (b == null || b.length != 4) return false;
-  // UTM eastings are 166,000…834,000 by definition (±3° from the central
-  // meridian at the equator, narrower elsewhere).
-  if (b[2] < 166000 || b[0] > 834000) return true;
-  // Northings: southern hemisphere runs ~1,000,000 (far south) to
-  // 10,000,000 (equator); northern runs 0 to 10,000,000. A local grid
-  // with plausible eastings but tiny northings is caught here.
+  final b = flow.parsed?.doc.bounds;
+  if (b == null || b.length != 4 || b.any((v) => !v.isFinite)) return false;
+  if (b[2] < 100000 || b[0] > 900000) return true;
   if (flow.utmSouth) return b[3] < 1000000 || b[1] > 10000000;
   return b[1] < 0 || b[3] > 10000000;
 }
@@ -704,13 +755,15 @@ String _eastingRange(DxfImportFlow flow) {
 }
 
 /// Step 3: UTM zone or a saved local grid.
-class _CrsStep extends StatelessWidget {  const _CrsStep({
+class _CrsStep extends StatelessWidget {
+  const _CrsStep({
     required this.flow,
     required this.grids,
     required this.gridsLoading,
     required this.error,
     required this.onChanged,
     required this.onNewGrid,
+    required this.onDeleteGrid,
     required this.onImport,
   });
   final DxfImportFlow flow;
@@ -719,158 +772,180 @@ class _CrsStep extends StatelessWidget {  const _CrsStep({
   final String? error;
   final VoidCallback onChanged;
   final VoidCallback onNewGrid;
+  final Future<void> Function(DxfLocalGrid) onDeleteGrid;
   final VoidCallback onImport;
 
   @override
   Widget build(BuildContext context) {
     final crs = flow.crs;
-    return Padding(
-      padding: const EdgeInsets.all(16),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          SegmentedButton<bool>(
-            segments: const [
-              ButtonSegment(value: true, label: Text('UTM')),
-              ButtonSegment(value: false, label: Text('Local grid')),
-            ],
-            selected: {flow.useUtm},
-            onSelectionChanged: (s) {
-              flow.useUtm = s.first;
-              onChanged();
-            },
-          ),
-          const SizedBox(height: 16),
-          if (flow.useUtm) ...[
-            Text('UTM zone', style: Theme.of(context).textTheme.titleMedium),
-            const SizedBox(height: 8),
-            Row(
+    return Column(
+      children: [
+        Expanded(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Expanded(
-                  child: DropdownButtonFormField<int>(
-                    initialValue: flow.utmZone,
-                    decoration: const InputDecoration(
-                      border: OutlineInputBorder(),
-                      labelText: 'Zone',
-                    ),
-                    items: [
-                      for (var z = 1; z <= 60; z++)
-                        DropdownMenuItem(value: z, child: Text('Zone $z')),
-                    ],
-                    onChanged: (z) {
-                      if (z != null) {
-                        flow.utmZone = z;
-                        flow.utmConfigured = true;
-                        onChanged();
-                      }
-                    },
-                  ),
-                ),
-                const SizedBox(width: 12),
                 SegmentedButton<bool>(
                   segments: const [
-                    ButtonSegment(value: false, label: Text('N')),
-                    ButtonSegment(value: true, label: Text('S')),
+                    ButtonSegment(value: true, label: Text('UTM')),
+                    ButtonSegment(value: false, label: Text('Local grid')),
                   ],
-                  selected: {flow.utmSouth},
+                  selected: {flow.useUtm},
                   onSelectionChanged: (s) {
-                    flow.utmSouth = s.first;
-                    flow.utmConfigured = true;
+                    flow.useUtm = s.first;
                     onChanged();
                   },
                 ),
-              ],
-            ),
-            const SizedBox(height: 8),
-            Text(
-              'Applies to the whole drawing. The zone is remembered for next time.',
-              style: Theme.of(context).textTheme.bodySmall,
-            ),
-            if (_looksNonUtm(flow)) ...[
-              const SizedBox(height: 12),
-              Card(
-                color: Colors.amber.withValues(alpha: 0.15),
-                child: Padding(
-                  padding: const EdgeInsets.all(12),
-                  child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
+                const SizedBox(height: 16),
+                if (flow.useUtm) ...[
+                  Text('UTM zone',
+                      style: Theme.of(context).textTheme.titleMedium),
+                  const SizedBox(height: 8),
+                  Row(
                     children: [
-                      const Icon(Icons.warning_amber, color: Colors.amber),
-                      const SizedBox(width: 8),
                       Expanded(
-                        child: Text(
-                          'These coordinates (E ${_eastingRange(flow)}) '
-                          "don't look like UTM eastings — valid UTM "
-                          'eastings are 166,000…834,000. If this drawing '
-                          'uses a local mine grid, switch to Local grid '
-                          'above.',
-                          style: Theme.of(context).textTheme.bodySmall,
+                        child: DropdownButtonFormField<int>(
+                          initialValue: flow.utmZone,
+                          decoration: const InputDecoration(
+                            border: OutlineInputBorder(),
+                            labelText: 'Zone',
+                          ),
+                          items: [
+                            for (var z = 1; z <= 60; z++)
+                              DropdownMenuItem(
+                                  value: z, child: Text('Zone $z')),
+                          ],
+                          onChanged: (z) {
+                            if (z != null) {
+                              flow.utmZone = z;
+                              flow.utmConfigured = true;
+                              onChanged();
+                            }
+                          },
                         ),
+                      ),
+                      const SizedBox(width: 12),
+                      SegmentedButton<bool>(
+                        segments: const [
+                          ButtonSegment(value: false, label: Text('N')),
+                          ButtonSegment(value: true, label: Text('S')),
+                        ],
+                        selected: {flow.utmSouth},
+                        onSelectionChanged: (s) {
+                          flow.utmSouth = s.first;
+                          flow.utmConfigured = true;
+                          onChanged();
+                        },
                       ),
                     ],
                   ),
-                ),
-              ),
-            ],
-          ] else ...[
-            Text('Mine grid', style: Theme.of(context).textTheme.titleMedium),
-            const SizedBox(height: 8),
-            if (gridsLoading)
-              const Center(child: CircularProgressIndicator())
-            else if (grids.isEmpty)
-              const Card(
-                child: Padding(
-                  padding: EdgeInsets.all(12),
-                  child: Text(
-                      'No local grids yet. Define one from two reference points.'),
-                ),
-              )
-            else
-              RadioGroup<DxfLocalGrid>(
-                groupValue: flow.selectedGrid,
-                onChanged: (v) {
-                  flow.selectedGrid = v;
-                  onChanged();
-                },
-                child: Column(
-                  children: [
-                    for (final g in grids)
-                      RadioListTile<DxfLocalGrid>(
-                        title: Text(g.name),
-                        subtitle: Text(
-                          'UTM ${g.zone}${g.southernHemisphere ? 'S' : 'N'} • '
-                          'scale ${g.scale.toStringAsFixed(4)} • '
-                          'rot ${g.rotationDeg.toStringAsFixed(1)}°',
+                  const SizedBox(height: 8),
+                  Text(
+                    'Applies to the whole drawing. The zone is remembered for next time.',
+                    style: Theme.of(context).textTheme.bodySmall,
+                  ),
+                  if (_looksNonUtm(flow)) ...[
+                    const SizedBox(height: 12),
+                    Card(
+                      color: Colors.amber.withValues(alpha: 0.15),
+                      child: Padding(
+                        padding: const EdgeInsets.all(12),
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            const Icon(Icons.warning_amber,
+                                color: Colors.amber),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                'These coordinates (E ${_eastingRange(flow)}) '
+                                "don't look like UTM coordinates — valid UTM "
+                                'eastings fall in 100,000…900,000. If this drawing '
+                                'uses a local mine grid, switch to Local grid '
+                                'above.',
+                                style: Theme.of(context).textTheme.bodySmall,
+                              ),
+                            ),
+                          ],
                         ),
-                        value: g,
                       ),
+                    ),
                   ],
-                ),
-              ),
-            const SizedBox(height: 8),
-            OutlinedButton.icon(
-              onPressed: onNewGrid,
-              icon: const Icon(Icons.add),
-              label: const Text('New local grid'),
-            ),
-          ],
-          if (error != null) ...[
-            const SizedBox(height: 12),
-            Text(error!, style: TextStyle(color: Colors.redAccent[100])),
-          ],
-          const Spacer(),
-          SizedBox(
-            width: double.infinity,
-            child: FilledButton.icon(
-              onPressed: crs == null ? null : onImport,
-              icon: const Icon(Icons.download),
-              label: Text(crs == null
-                  ? 'Pick a coordinate system first'
-                  : 'Import drawing'),
+                ] else ...[
+                  Text('Mine grid',
+                      style: Theme.of(context).textTheme.titleMedium),
+                  const SizedBox(height: 8),
+                  if (gridsLoading)
+                    const Center(child: CircularProgressIndicator())
+                  else if (grids.isEmpty)
+                    const Card(
+                      child: Padding(
+                        padding: EdgeInsets.all(12),
+                        child: Text(
+                            'No local grids yet. Define one from two reference points.'),
+                      ),
+                    )
+                  else
+                    RadioGroup<DxfLocalGrid>(
+                      groupValue: flow.selectedGrid,
+                      onChanged: (v) {
+                        flow.selectedGrid = v;
+                        onChanged();
+                      },
+                      child: Column(
+                        children: [
+                          for (final g in grids)
+                            RadioListTile<DxfLocalGrid>(
+                              title: Text(g.name),
+                              subtitle: Text(
+                                'UTM ${g.zone}${g.southernHemisphere ? 'S' : 'N'} • '
+                                'scale ${g.scale.toStringAsFixed(4)} • '
+                                'rot ${g.rotationDeg.toStringAsFixed(1)}°',
+                              ),
+                              secondary: IconButton(
+                                icon: const Icon(Icons.delete_outline),
+                                tooltip: 'Delete saved grid',
+                                onPressed: () => onDeleteGrid(g),
+                              ),
+                              value: g,
+                            ),
+                        ],
+                      ),
+                    ),
+                  const SizedBox(height: 8),
+                  OutlinedButton.icon(
+                    onPressed: onNewGrid,
+                    icon: const Icon(Icons.add),
+                    label: const Text('New local grid'),
+                  ),
+                ],
+                if (error != null) ...[
+                  const SizedBox(height: 12),
+                  Text(error!,
+                      style: TextStyle(color: Colors.redAccent[100])),
+                ],
+              ],
             ),
           ),
-        ],
-      ),
+        ),
+        SafeArea(
+          top: false,
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: SizedBox(
+              width: double.infinity,
+              child: FilledButton.icon(
+                onPressed: crs == null ? null : onImport,
+                icon: const Icon(Icons.download),
+                label: Text(crs == null
+                    ? 'Pick a coordinate system first'
+                    : 'Import drawing'),
+              ),
+            ),
+          ),
+        ),
+      ],
     );
   }
 }
@@ -1043,7 +1118,7 @@ class _RefPointCard extends StatelessWidget {
                         decimal: true, signed: true),
                     inputFormatters: [
                       FilteringTextInputFormatter.allow(
-                          RegExp(r'[0-9.\-]')),
+                          RegExp(r'[0-9.,\-]')),
                     ],
                   ),
                 ),
@@ -1059,7 +1134,7 @@ class _RefPointCard extends StatelessWidget {
                         decimal: true, signed: true),
                     inputFormatters: [
                       FilteringTextInputFormatter.allow(
-                          RegExp(r'[0-9.\-]')),
+                          RegExp(r'[0-9.,\-]')),
                     ],
                   ),
                 ),
@@ -1114,8 +1189,12 @@ class _RefPointCard extends StatelessWidget {
                         labelText: 'Latitude',
                         border: OutlineInputBorder(),
                       ),
-                      keyboardType:
-                          const TextInputType.numberWithOptions(decimal: true),
+                      keyboardType: const TextInputType.numberWithOptions(
+                          decimal: true, signed: true),
+                      inputFormatters: [
+                        FilteringTextInputFormatter.allow(
+                            RegExp(r'[0-9.,\-]')),
+                      ],
                     ),
                   ),
                   const SizedBox(width: 8),
@@ -1126,8 +1205,12 @@ class _RefPointCard extends StatelessWidget {
                         labelText: 'Longitude',
                         border: OutlineInputBorder(),
                       ),
-                      keyboardType:
-                          const TextInputType.numberWithOptions(decimal: true),
+                      keyboardType: const TextInputType.numberWithOptions(
+                          decimal: true, signed: true),
+                      inputFormatters: [
+                        FilteringTextInputFormatter.allow(
+                            RegExp(r'[0-9.,\-]')),
+                      ],
                     ),
                   ),
                 ],

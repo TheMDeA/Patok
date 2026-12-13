@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../theme.dart';
 import '../update_service.dart';
@@ -218,8 +218,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   const Text(
                     'Offline georeferenced map reader for Android.\n'
                     'Reads OGC georegistration (/VP /Measure) and '
-                    'TerraGo (/LGIDict) PDFs. Maps render with PDFium; '
-                    'coordinates reprojected with PROJ.',
+                    'TerraGo (/LGIDict) PDFs, plus AutoCAD DXF drawings '
+                    '(UTM and saved local grids). Maps render with PDFium & '
+                    'MapLibre; coordinates reprojected with PROJ.',
                     style: TextStyle(color: Colors.grey),
                   ),
                 ],

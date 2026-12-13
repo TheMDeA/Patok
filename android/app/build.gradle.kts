@@ -41,9 +41,9 @@ android {
 
     signingConfigs {
         create("release") {
-            if (releaseKeystorePath != null &&
-                releaseKeystorePassword != null &&
-                releaseKeyAlias != null
+            if (!releaseKeystorePath.isNullOrBlank() &&
+                !releaseKeystorePassword.isNullOrBlank() &&
+                !releaseKeyAlias.isNullOrBlank()
             ) {
                 storeFile = file(releaseKeystorePath)
                 storePassword = releaseKeystorePassword
@@ -55,16 +55,16 @@ android {
 
     buildTypes {
         release {
-            signingConfig = if (releaseKeystorePath != null &&
-                releaseKeystorePassword != null &&
-                releaseKeyAlias != null
+            signingConfig = if (!releaseKeystorePath.isNullOrBlank() &&
+                !releaseKeystorePassword.isNullOrBlank() &&
+                !releaseKeyAlias.isNullOrBlank()
             ) {
                 signingConfigs.getByName("release")
             } else {
                 // Signing with the debug keys for now, so `flutter run --release` works.
                 // WARNING: this must never ship as a release — the CI workflow
                 // verifies the built APK's signature and fails the release
-                // when it finds debug keys (see patok-build-apk.yml).
+                // when it finds debug keys (see build-apk.yml).
                 logger.warn(
                     "No release keystore configured (ANDROID_KEYSTORE_*); " +
                         "release build is signed with DEBUG keys and must " +

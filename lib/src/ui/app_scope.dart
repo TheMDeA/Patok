@@ -32,7 +32,7 @@ class AppScope extends InheritedWidget {
   final DxfLocalGridStore localGrids;
 
   static AppScope of(BuildContext context) {
-    final scope = context.dependOnInheritedWidgetOfExactType<AppScope>();
+    final scope = context.getInheritedWidgetOfExactType<AppScope>();
     assert(scope != null, 'AppScope not found in widget tree');
     return scope!;
   }

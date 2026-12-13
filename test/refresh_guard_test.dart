@@ -65,5 +65,45 @@ void main() {
       await guard.run(() async => runs++);
       expect(runs, 2);
     });
+
+    test('runs only the latest queued body when superseded mid-flight', () async {
+      final guard = RefreshGuard();
+      final seen = <String>[];
+      final first = guard.run(() async {
+        seen.add('first');
+        await Future.delayed(const Duration(milliseconds: 20));
+      });
+      final stale = guard.run(() async => seen.add('stale'));
+      final latest = guard.run(() async => seen.add('latest'));
+      await Future.wait([first, stale, latest]);
+      expect(seen, ['first', 'latest']);
+    });
+  });
+
+  group('SerialQueue', () {
+    test('runs tasks strictly one at a time in FIFO order', () async {
+      final queue = SerialQueue();
+      final log = <String>[];
+      var active = 0;
+      Future<void> task(String name, int delayMs) => queue.run(() async {
+            active++;
+            expect(active, 1);
+            await Future.delayed(Duration(milliseconds: delayMs));
+            log.add(name);
+            active--;
+          });
+      await Future.wait([task('a', 15), task('b', 5), task('c', 1)]);
+      expect(log, ['a', 'b', 'c']);
+    });
+
+    test('continues executing queued tasks after an error', () async {
+      final queue = SerialQueue();
+      await expectLater(
+        queue.run(() async => throw StateError('fail')),
+        throwsStateError,
+      );
+      final res = await queue.run(() async => 42);
+      expect(res, 42);
+    });
   });
 }

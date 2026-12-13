@@ -1,11 +1,14 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:ffi';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:geolocator/geolocator.dart';
+import 'package:image/image.dart' as img;
 import 'package:patok/src/dxf/dxf_crs.dart';
 import 'package:patok/src/dxf/dxf_import.dart';
 import 'package:patok/src/models.dart';
@@ -166,6 +169,35 @@ class _FakeLocation extends LocationService {
   Stream<Position> rawPositionStream() => stream.stream;
 }
 
+bool _hasPdfium() {
+  if (!Platform.isLinux) return true;
+  try {
+    DynamicLibrary.open('libpdfium.so');
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+class _FakeRenderService extends RenderService {
+  @override
+  Future<Uint8List> renderThumbnail({
+    required String pdfPath,
+    required PageGeoref georef,
+    double maxEdge = 320,
+  }) =>
+      encodeBgraToPng(
+        2,
+        2,
+        Uint8List.fromList([
+          0, 0, 255, 255,
+          0, 0, 255, 255,
+          0, 0, 255, 255,
+          0, 0, 255, 255,
+        ]),
+      );
+}
+
 Future<void> _removeAny(String path) async {
   final type = await FileSystemEntity.type(path);
   if (type == FileSystemEntityType.file) {
@@ -203,6 +235,8 @@ void main() {
       'waypoints.json.tmp',
       'measurements.json',
       'measurements.json.tmp',
+      'active_track.json',
+      'active_track.json.tmp',
     ]) {
       await _removeAny('${appDir.path}/$name');
     }
@@ -396,7 +430,7 @@ void main() {
     test('importFile happy path copies, registers and thumbnails',
         () async {
       final lib = await MapLibrary.load();
-      final service = ImportService(lib, RenderService());
+      final service = ImportService(lib, _FakeRenderService());
       final src = File('${docsDir.path}/geo.pdf');
       await src.writeAsBytes(buildGeoPdf());
       final map = await service.importFile(src.path, (_) {});
@@ -412,7 +446,7 @@ void main() {
     test('import with a broken page reports it, does not drop it silently',
         () async {
       final lib = await MapLibrary.load();
-      final service = ImportService(lib, RenderService());
+      final service = ImportService(lib, _FakeRenderService());
       final src = File('${docsDir.path}/one-bad-page.pdf');
       // Page 1 has collinear control points (all LPTS y=0): the affine
       // fit is singular. Page 2 is valid.
@@ -507,33 +541,84 @@ void main() {
   });
 
   group('RenderService PNG encode (o19)', () {
-    test('renderPage returns a valid PNG', () async {
+    test('encodeBgraToPng swaps BGRA channels to RGBA and writes valid PNG',
+        () async {
       final render = RenderService();
-      final src = File('${docsDir.path}/render.pdf');
-      await src.writeAsBytes(buildGeoPdf());
-      final overlay = await render.renderPage(
-        pdfPath: src.path,
-        georef: PageGeoref(
-          pageIndex: 0,
-          pageWidthPt: 612,
-          pageHeightPt: 792,
-          rotation: 0,
-          kind: GeorefKind.ogc,
-          a: 1,
-          b: 0,
-          c: 0,
-          d: 0,
-          e: 1,
-          f: 0,
-          srcIsLonLat: true,
-        ),
-        dpi: 72,
-      );
-      expect(overlay.width, 612);
-      expect(overlay.height, 792);
-      // PNG magic bytes.
-      expect(overlay.pngBytes.sublist(0, 4), [0x89, 0x50, 0x4E, 0x47]);
+      final bgra = Uint8List.fromList([
+        10, 20, 30, 255, // pixel (0,0): B=10, G=20, R=30, A=255
+        40, 50, 60, 200,
+        70, 80, 90, 255,
+        100, 110, 120, 255,
+      ]);
+      final png = await render.encodeBgraToPng(2, 2, bgra);
+      expect(png.sublist(0, 4), [0x89, 0x50, 0x4E, 0x47]);
+      final decoded = img.decodePng(png);
+      expect(decoded, isNotNull);
+      expect(decoded!.width, 2);
+      expect(decoded.height, 2);
+      final p0 = decoded.getPixel(0, 0);
+      expect(p0.r.toInt(), 30);
+      expect(p0.g.toInt(), 20);
+      expect(p0.b.toInt(), 10);
+      expect(p0.a.toInt(), 255);
     });
+
+    test('clampRegionRect clamps bounds and handles inverted or zero rects',
+        () {
+      final r1 = RenderService.clampRegionRect(
+        p0: const math.Point(-50, 300),
+        p1: const math.Point(250, -10),
+        fullW: 200,
+        fullH: 200,
+      );
+      expect(r1.x, 0);
+      expect(r1.y, 0);
+      expect(r1.width, 200);
+      expect(r1.height, 200);
+
+      final r2 = RenderService.clampRegionRect(
+        p0: const math.Point(100, 100),
+        p1: const math.Point(100, 100),
+        fullW: 200,
+        fullH: 200,
+      );
+      expect(r2.x, 100);
+      expect(r2.y, 100);
+      expect(r2.width, 1);
+      expect(r2.height, 1);
+    });
+
+    test(
+      'renderPage returns a valid PNG',
+      skip: _hasPdfium() ? null : 'libpdfium.so not installed on this test host',
+      () async {
+        final render = RenderService();
+        final src = File('${docsDir.path}/render.pdf');
+        await src.writeAsBytes(buildGeoPdf());
+        final overlay = await render.renderPage(
+          pdfPath: src.path,
+          georef: PageGeoref(
+            pageIndex: 0,
+            pageWidthPt: 612,
+            pageHeightPt: 792,
+            rotation: 0,
+            kind: GeorefKind.ogc,
+            a: 1,
+            b: 0,
+            c: 0,
+            d: 0,
+            e: 1,
+            f: 0,
+            srcIsLonLat: true,
+          ),
+          dpi: 72,
+        );
+        expect(overlay.width, 612);
+        expect(overlay.height, 792);
+        // PNG magic bytes.
+        expect(overlay.pngBytes.sublist(0, 4), [0x89, 0x50, 0x4E, 0x47]);
+      },
+    );
   });
 
   group('TrackRecorder (#14)', () {
@@ -559,9 +644,84 @@ void main() {
       expect(m.lengthMeters, greaterThan(0));
       await controller.close();
     });
+
+    test('stream error keeps partial points and savePartial/discardPartial clean up',
+        () async {
+      final controller = StreamController<Position>.broadcast();
+      final recorder = TrackRecorder(_FakeLocation(controller));
+      await recorder.start();
+      controller.add(_fix(106.8, -6.2));
+      controller.add(_fix(106.801, -6.2));
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      controller.addError(StateError('permission revoked'));
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+
+      expect(recorder.isRecording.value, isFalse);
+      expect(recorder.hasUnsavedTrack.value, isTrue);
+      expect(recorder.hasPartialPoints, isTrue);
+      final checkpoint = File('${appDir.path}/active_track.json');
+      expect(await checkpoint.exists(), isTrue);
+
+      final saved = await recorder.savePartial('Recovered');
+      expect(saved, isNotNull);
+      expect(saved!.name, 'Recovered');
+      expect(saved.points, hasLength(2));
+      expect(recorder.hasUnsavedTrack.value, isFalse);
+      expect(await checkpoint.exists(), isFalse);
+
+      // Now test discardPartial() on another interrupted track.
+      await recorder.start();
+      controller.add(_fix(106.81, -6.21));
+      controller.add(_fix(106.82, -6.21));
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      controller.addError(StateError('gps off'));
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      expect(recorder.hasUnsavedTrack.value, isTrue);
+
+      await recorder.discardPartial();
+      expect(recorder.hasUnsavedTrack.value, isFalse);
+      expect(recorder.hasPartialPoints, isFalse);
+      expect(recorder.pointCount.value, 0);
+      expect(await checkpoint.exists(), isFalse);
+
+      recorder.dispose();
+      await controller.close();
+    });
+
+    test('recoverCrashedTrack restores valid checkpoint and drops corrupt ones',
+        () async {
+      final controller = StreamController<Position>.broadcast();
+      final checkpoint = File('${appDir.path}/active_track.json');
+      await checkpoint.parent.create(recursive: true);
+      await checkpoint.writeAsString(jsonEncode({
+        'startTime': '2026-04-05T10:20:30.000',
+        'points': [
+          [106.8, -6.2],
+          [106.801, -6.201],
+        ],
+      }));
+
+      final r1 = TrackRecorder(_FakeLocation(controller));
+      final recovered = await r1.recoverCrashedTrack();
+      expect(recovered, isNotNull);
+      expect(recovered!.points, hasLength(2));
+      expect(recovered.name, contains('2026-04-05 10:20'));
+      expect(await checkpoint.exists(), isFalse);
+
+      await checkpoint.writeAsString('{broken json');
+      expect(await r1.recoverCrashedTrack(), isNull);
+      expect(await checkpoint.exists(), isFalse);
+
+      r1.dispose();
+      await controller.close();
+    });
   });
 
   group('WaypointAverager incremental mean (o20)', () {
+    test('computeAverage rejects empty fix list with ArgumentError', () {
+      expect(() => computeAverage(const []), throwsArgumentError);
+    });
+
     test('live average matches computeAverage', () async {
       final controller = StreamController<Position>();
       final averager = WaypointAverager(_FakeLocation(controller));
@@ -603,6 +763,30 @@ void main() {
       expect(averager.average.value!.precisionMeters, 0);
       await controller.close();
     });
+
+    test('stream error surfaces message while preserving collected fixes',
+        () async {
+      final controller = StreamController<Position>();
+      final averager = WaypointAverager(_FakeLocation(controller));
+      await averager.start();
+      for (var i = 0; i < 10; i++) {
+        controller.add(_fix(115.5, -2.1));
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      controller.addError(StateError('gps lost'));
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+
+      expect(averager.isRunning, isFalse);
+      expect(averager.error.value, isNotNull);
+      final res = averager.stop(minFixes: 10);
+      expect(res, isNotNull);
+      expect(res!.fixCount, 10);
+
+      averager.dispose();
+      await averager.start();
+      expect(averager.isRunning, isFalse);
+      await controller.close();
+    });
   });
 
   group('SettingsService validation (m36)', () {
@@ -620,6 +804,16 @@ void main() {
       expect(settings.lastDxfUtmZone, 60);
       await settings.setLastDxfUtm(-5, true);
       expect(settings.lastDxfUtmZone, 1);
+    });
+
+    test('coordFormat validates values and falls back to utm', () async {
+      SharedPreferences.setMockInitialValues({'coordFormat': 'bogus'});
+      final settings = await SettingsService.load();
+      expect(settings.coordFormat, 'utm');
+      await settings.setCoordFormat('latlon');
+      expect(settings.coordFormat, 'latlon');
+      await settings.setCoordFormat('invalid');
+      expect(settings.coordFormat, 'utm');
     });
   });
 }

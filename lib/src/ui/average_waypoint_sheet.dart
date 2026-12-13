@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../theme.dart';
 import '../waypoint_averaging.dart';
@@ -76,49 +76,57 @@ class _AverageWaypointSheetState extends State<_AverageWaypointSheet> {
                   ?.copyWith(color: PatokTheme.onSurfaceDim),
             ),
             const SizedBox(height: 20),
-            if (_error != null)
-              Text(_error!, style: const TextStyle(color: Colors.red))
-            else
-              ValueListenableBuilder<int>(
-                valueListenable: widget.averager.fixCount,
-                builder: (context, count, _) {
-                  final done = count >= _target;
-                  return Column(
-                    children: [
-                      SizedBox(
-                        width: 120,
-                        height: 120,
-                        child: Stack(
-                          alignment: Alignment.center,
-                          children: [
-                            CircularProgressIndicator(
-                              value: (count / _target).clamp(0.0, 1.0),
-                              strokeWidth: 8,
-                              backgroundColor: PatokTheme.surface2,
-                              valueColor:
-                                  const AlwaysStoppedAnimation<Color>(
-                                      PatokTheme.accent),
-                            ),
-                            Text(
-                              '$count',
-                              style: textTheme.headlineMedium?.copyWith(
-                                fontWeight: FontWeight.bold,
-                                fontFamily: 'monospace',
+            ValueListenableBuilder<String?>(
+              valueListenable: widget.averager.error,
+              builder: (context, streamError, _) {
+                final err = _error ?? streamError;
+                if (err != null) {
+                  return Text(err, style: const TextStyle(color: Colors.redAccent));
+                }
+                return ValueListenableBuilder<int>(
+                  valueListenable: widget.averager.fixCount,
+                  builder: (context, count, _) {
+                    final done = count >= _target;
+                    return Column(
+                      children: [
+                        SizedBox(
+                          width: 120,
+                          height: 120,
+                          child: Stack(
+                            alignment: Alignment.center,
+                            children: [
+                              SizedBox.expand(
+                                child: CircularProgressIndicator(
+                                  value: (count / _target).clamp(0.0, 1.0),
+                                  strokeWidth: 8,
+                                  backgroundColor: PatokTheme.surface2,
+                                  valueColor:
+                                      const AlwaysStoppedAnimation<Color>(
+                                          PatokTheme.accent),
+                                ),
                               ),
-                            ),
-                          ],
+                              Text(
+                                '$count',
+                                style: textTheme.headlineMedium?.copyWith(
+                                  fontWeight: FontWeight.bold,
+                                  fontFamily: 'monospace',
+                                ),
+                              ),
+                            ],
+                          ),
                         ),
-                      ),
-                      const SizedBox(height: 8),
-                      Text(
-                        done ? 'Target reached' : 'of $_target fixes',
-                        style: textTheme.bodySmall?.copyWith(
-                            color: PatokTheme.onSurfaceDim),
-                      ),
-                    ],
-                  );
-                },
-              ),
+                        const SizedBox(height: 8),
+                        Text(
+                          done ? 'Target reached' : 'of $_target fixes',
+                          style: textTheme.bodySmall?.copyWith(
+                              color: PatokTheme.onSurfaceDim),
+                        ),
+                      ],
+                    );
+                  },
+                );
+              },
+            ),
             const SizedBox(height: 16),
             ValueListenableBuilder<AverageResult?>(
               valueListenable: widget.averager.average,
@@ -181,7 +189,7 @@ class _AverageWaypointSheetState extends State<_AverageWaypointSheet> {
                     builder: (context, count, _) => FilledButton(
                       style: FilledButton.styleFrom(
                         backgroundColor: PatokTheme.accent,
-                        foregroundColor: Colors.white,
+                        foregroundColor: Colors.black,
                       ),
                       onPressed: count >= 10
                           ? () {

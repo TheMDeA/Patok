@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
 import '../dxf/dxf_import.dart';
@@ -9,6 +9,8 @@ import '../models.dart';
 import '../share_intent_service.dart';
 import '../theme.dart';
 import '../update_service.dart';
+import 'app_scope.dart';
+import 'dxf_import_screen.dart';
 import 'field_screen.dart';
 import 'import_screen.dart';
 import 'library_screen.dart';
@@ -37,9 +39,33 @@ class _HomeScreenState extends State<HomeScreen> {
   @override
   void initState() {
     super.initState();
-    // Daily update check, after the first frame. Surfaces as a snackbar —
-    // never a blocking dialog.
+    // Startup checks after the first frame: crashed-track recovery +
+    // daily update check. Never block launch with modal dialogs.
     WidgetsBinding.instance.addPostFrameCallback((_) async {
+      if (!mounted) return;
+      final scope = AppScope.of(context);
+      final recovered = await scope.trackRecorder.recoverCrashedTrack();
+      if (recovered != null && mounted) {
+        try {
+          final ms = await scope.fieldData.measurements();
+          if (!ms.any((m) => m.id == recovered.id)) {
+            ms.add(recovered);
+            await scope.fieldData.saveMeasurements(ms);
+          }
+          _fieldKey.currentState?.refresh();
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(
+                content: Text(
+                  'Recovered unsaved track "${recovered.name}" '
+                  '(${recovered.points.length} pts)',
+                ),
+              ),
+            );
+          }
+        } catch (_) {}
+      }
+
       final info = await maybeAutoCheckUpdate();
       if (!mounted || info == null) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -53,16 +79,14 @@ class _HomeScreenState extends State<HomeScreen> {
         ),
       );
     });
-    // "Open with Patok": a PDF shared from another app. Cold-start shares
-    // are buffered natively and delivered on first listen; later shares
+    // "Open with Patok": a PDF or DXF shared from another app. Cold-start
+    // shares are buffered natively and delivered on first listen; later shares
     // arrive live on the same stream.
-    _shareSub = ShareIntentService().sharedPdfStream.listen(
+    _shareSub = ShareIntentService().sharedFileStream.listen(
       (path) {
         if (mounted) _importShared(path);
       },
       onError: (Object e) {
-        // The native share copy failed (e.g. the sending app revoked
-        // the file): say so instead of doing nothing.
         if (!mounted) return;
         final msg = e is PlatformException
             ? (e.message ?? 'Could not open the shared file')
@@ -76,31 +100,58 @@ class _HomeScreenState extends State<HomeScreen> {
 
   StreamSubscription<String>? _shareSub;
 
-  /// Imports a PDF shared from another app, then opens it on the map.
+  /// Imports a PDF or DXF shared from another app, then opens it on the map.
   Future<void> _importShared(String path) async {
-    if (!path.toLowerCase().endsWith('.pdf')) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-              content: Text('Patok can only open PDF files')),
+    final lower = path.toLowerCase();
+    try {
+      if (lower.endsWith('.pdf')) {
+        final map = await Navigator.push<GeoMap>(
+          context,
+          MaterialPageRoute(builder: (_) => ImportScreen(sharedPath: path)),
         );
+        if (map != null && mounted) _openMap(map);
+      } else if (lower.endsWith('.dxf')) {
+        final flow = DxfImportFlow();
+        var useShared = true;
+        while (mounted) {
+          final result = await Navigator.push<dynamic>(
+            context,
+            MaterialPageRoute(
+              builder: (_) => DxfImportScreen(
+                flow: flow,
+                sharedPath: useShared ? path : null,
+              ),
+            ),
+          );
+          useShared = false;
+          if (result is DxfImport) {
+            if (mounted) _openDxf(result);
+            break;
+          }
+          if (result is DxfPickRequested) {
+            final pt = await _pickPointOnMap(result.prompt);
+            if (pt != null) {
+              flow.setRealPosition(result.pointIndex, pt.lon, pt.lat);
+            }
+            continue;
+          }
+          break;
+        }
+      } else {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text('Patok can only open PDF or DXF files'),
+            ),
+          );
+        }
       }
-      return;
-    }
-    final map = await Navigator.push<GeoMap>(
-      context,
-      MaterialPageRoute(
-          builder: (_) => ImportScreen(sharedPath: path)),
-    );
-    if (map != null && mounted) {
-      // The shared file is a disposable copy in the app cache; the
-      // import already copied it into the library, so remove it.
+    } finally {
+      // Always clean up the disposable native share cache copy.
       try {
-        await File(path).delete();
-      } catch (_) {
-        // Best effort: a leftover cache copy is harmless.
-      }
-      _openMap(map);
+        final f = File(path);
+        if (await f.exists()) await f.delete();
+      } catch (_) {}
     }
   }
 
@@ -111,30 +162,33 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   void _openMap(GeoMap map) {
-    setState(() => _index = 0);
+    _onTab(0);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _mapState?.openMap(map);
     });
   }
 
   void _openDxf(DxfImport imp) {
-    setState(() => _index = 0);
+    _onTab(0);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _mapState?.openDxf(imp);
     });
   }
 
+  void _jumpToPoint(double lon, double lat) {
+    _onTab(0);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _mapState?.jumpToPoint(lon, lat);
+    });
+  }
+
   /// Map-tab point picker for DXF grid calibration: switches to the Map
   /// tab, waits for the native map, and completes with the picked
-  /// position (or null if cancelled / unavailable). Shows a status
-  /// message if the map takes a while to become ready, and a clear
-  /// error instead of silently giving up when it never does.
+  /// position (or null if cancelled / unavailable).
   Future<({double lon, double lat})?> _pickPointOnMap(String prompt) async {
     _onTab(0);
     var ready = false;
     var statusShown = false;
-    // Only mention the wait if it drags on; the common case is fast
-    // and shows nothing.
     final statusTimer = Timer(const Duration(seconds: 1), () {
       if (!ready && mounted) {
         statusShown = true;
@@ -176,20 +230,20 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   void _goToGps() {
-    setState(() => _index = 0);
+    _onTab(0);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _mapState?.goToGps();
     });
   }
 
   void _startMeasure() {
-    setState(() => _index = 0);
+    _onTab(0);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _mapState?.startMeasureMode();
     });
   }
 
-  void _goToLibrary() => setState(() => _index = 1);
+  void _goToLibrary() => _onTab(1);
 
   void _onTab(int i) {
     // A tab switch away from the map cancels an active point pick so the
@@ -198,7 +252,7 @@ class _HomeScreenState extends State<HomeScreen> {
       _mapState?.cancelPick();
     }
     // Leaving the Map tab hides it: the map's GPS-bar and recording
-    // timers only run while the tab is visible (o12).
+    // timers only run while the tab is visible.
     if (i != 0) {
       _mapState?.didBecomeHidden();
     }
@@ -229,6 +283,7 @@ class _HomeScreenState extends State<HomeScreen> {
             key: _fieldKey,
             onGoToGps: _goToGps,
             onMeasure: _startMeasure,
+            onJumpToPoint: _jumpToPoint,
           ),
         ],
       ),

@@ -113,17 +113,21 @@ class PdfParser {
   // ---------------------------------------------------------------- xref
 
   void _parseXrefChain() {
-    final xrefOffset = _findStartXref();
-    var offset = xrefOffset;
+    final visited = <int>{};
+    var offset = _findStartXref();
     var first = true;
-    while (true) {
-      final next = _parseXrefAt(offset, first);
+    while (visited.add(offset)) {
+      final next = _parseXrefAt(offset, first, visited);
+      first = false;
       if (next == null) break;
       offset = next;
-      first = false;
     }
     if (_trailerDict == null || _trailerDict!.entries.isEmpty) {
       throw PdfParseException('No trailer dictionary found');
+    }
+    if (_trailerDict!['Encrypt'] != null) {
+      throw PdfParseException(
+          'Encrypted or password-protected PDFs are not supported');
     }
   }
 
@@ -162,11 +166,14 @@ class PdfParser {
   }
 
   /// Parses one xref section; returns the /Prev offset or null.
-  int? _parseXrefAt(int offset, bool first) {
+  int? _parseXrefAt(int offset, bool first, Set<int> visited) {
+    if (offset < 0 || offset >= _bytes.length) {
+      throw PdfParseException('XRef offset $offset out of bounds');
+    }
     final c = _Cursor(_bytes)..pos = offset;
     c.skipWhitespaceAndComments();
     if (c.tryKeyword('xref')) {
-      return _parseClassicXref(c);
+      return _parseClassicXref(c, visited);
     }
     // Otherwise it must be an xref stream: "n g obj" + stream dict.
     final objNum = _parseAsciiInt(c);
@@ -176,11 +183,10 @@ class PdfParser {
     if (obj is! PdfStream) {
       throw PdfParseException('Expected xref stream at $offset');
     }
-    _parseXrefStream(objNum, gen, obj);
-    return null; // /Prev handled inside via dict
+    return _parseXrefStream(objNum, gen, obj);
   }
 
-  int? _parseClassicXref(_Cursor c) {
+  int? _parseClassicXref(_Cursor c, Set<int> visited) {
     while (true) {
       c.skipWhitespaceAndComments();
       if (c.tryKeyword('trailer')) {
@@ -189,6 +195,14 @@ class PdfParser {
           throw PdfParseException('Trailer is not a dictionary');
         }
         _trailerDict ??= dict;
+        // Hybrid-reference PDFs carry a companion /XRefStm with compressed objects.
+        final xrefStmObj = deref(dict['XRefStm']);
+        if (xrefStmObj is PdfNumber) {
+          final stmOffset = xrefStmObj.asInt;
+          if (visited.add(stmOffset)) {
+            _parseXrefAt(stmOffset, false, visited);
+          }
+        }
         // /Prev is usually a direct integer, but resolve it like any
         // other value so an indirect reference still works.
         final prevObj = deref(dict['Prev']);
@@ -197,7 +211,10 @@ class PdfParser {
       // subsection: firstObj count
       final firstObj = _parseAsciiInt(c);
       final count = _parseAsciiInt(c);
-      // consume end of line
+      // consume optional spaces/tabs then end of line
+      while (!c.eof && (c.peek() == 32 || c.peek() == 9)) {
+        c.read();
+      }
       while (!c.eof && (c.peek() == 10 || c.peek() == 13)) {
         c.read();
       }
@@ -243,7 +260,7 @@ class PdfParser {
     }
   }
 
-  void _parseXrefStream(int objNum, int gen, PdfStream stream) {
+  int? _parseXrefStream(int objNum, int gen, PdfStream stream) {
     final dict = stream.dict;
     final wObj = deref(dict['W']);
     if (wObj is! PdfArray || wObj.items.length != 3) {
@@ -254,6 +271,9 @@ class PdfParser {
     final w1 = wNums[0].toInt();
     final w2 = wNums[1].toInt();
     final w3 = wNums[2].toInt();
+    if (w1 < 0 || w2 < 0 || w3 < 0 || w1 > 8 || w2 > 8 || w3 > 8) {
+      throw PdfParseException('Invalid /W widths in XRef stream');
+    }
     final sizeObj = deref(dict['Size']);
     final size = sizeObj is PdfNumber ? sizeObj.asInt : 0;
     final indexObj = deref(dict['Index']);
@@ -262,6 +282,9 @@ class PdfParser {
 
     var p = 0;
     int readField(int width) {
+      if (p + width > raw.length) {
+        throw PdfParseException('Truncated XRef stream');
+      }
       var v = 0;
       for (var i = 0; i < width; i++) {
         v = (v << 8) | raw[p++];
@@ -296,12 +319,12 @@ class PdfParser {
 
     _trailerDict ??= dict;
     final prevObj = deref(dict['Prev']);
-    if (prevObj is PdfNumber) {
-      _parseXrefAt(prevObj.asInt, false);
-    }
+    return prevObj is PdfNumber ? prevObj.asInt : null;
   }
 
   // ------------------------------------------------------------- decode
+
+  static const _maxDecodedStreamBytes = 64 * 1024 * 1024;
 
   /// Decodes stream data according to /Filter (FlateDecode supported,
   /// with PNG/TIFF predictors).
@@ -318,17 +341,24 @@ class PdfParser {
       }
     }
     final decodeParms = deref(stream.dict['DecodeParms']);
-    PdfDict? parms;
+    final parmsList = <PdfDict?>[];
     if (decodeParms is PdfDict) {
-      parms = decodeParms;
-    } else if (decodeParms is PdfArray && decodeParms.items.isNotEmpty) {
-      final first = deref(decodeParms.items.first);
-      if (first is PdfDict) parms = first;
+      parmsList.add(decodeParms);
+    } else if (decodeParms is PdfArray) {
+      for (final item in decodeParms.items) {
+        final resolved = deref(item);
+        parmsList.add(resolved is PdfDict ? resolved : null);
+      }
     }
-    for (final f in filters) {
+    for (var i = 0; i < filters.length; i++) {
+      final f = filters[i];
+      final parms = i < parmsList.length ? parmsList[i] : null;
       if (f == 'FlateDecode' || f == 'Fl') {
-        data = Uint8List.fromList(ZLibCodec().decode(data));
-        data = _applyPredictor(data, parms);
+        final decoded = ZLibCodec().decode(data);
+        if (decoded.length > _maxDecodedStreamBytes) {
+          throw PdfParseException('Decoded stream exceeds size limit');
+        }
+        data = _applyPredictor(Uint8List.fromList(decoded), parms);
       } else {
         throw PdfParseException('Unsupported stream filter: $f');
       }
@@ -345,6 +375,9 @@ class PdfParser {
     if (bpc != 8) {
       throw PdfParseException('Predictor with $bpc bpc not supported');
     }
+    if (columns <= 0 || colors <= 0) {
+      throw PdfParseException('Invalid predictor dimensions');
+    }
     final rowLen = columns * colors;
     if (predictor == 2) {
       // TIFF horizontal differencing
@@ -360,11 +393,14 @@ class PdfParser {
       }
       return out;
     }
+    if (predictor < 10 || predictor > 15) {
+      throw PdfParseException('Unsupported predictor $predictor');
+    }
     // PNG predictors 10-15: each row prefixed by filter type byte.
-    // Every complete row consumes exactly rowLen + 1 bytes, so the row
-    // count — and the output size — is known up front: preallocate
-    // instead of growing a List<int> row by row.
     final rowCount = data.length ~/ (rowLen + 1);
+    if (rowCount * rowLen > _maxDecodedStreamBytes) {
+      throw PdfParseException('Decoded stream exceeds size limit');
+    }
     final out = Uint8List(rowCount * rowLen);
     var p = 0;
     var prevRow = List<int>.filled(rowLen, 0);
@@ -415,38 +451,67 @@ class PdfParser {
 
   // ------------------------------------------------------------- resolve
 
-  /// Resolves indirect references (with caching).
+  final Set<int> _resolving = {};
+
+  /// Resolves indirect references (with caching, cycle detection, and
+  /// chained ref following).
   PdfObject deref(PdfObject? obj) {
-    if (obj is! PdfRef) return obj ?? const PdfNull();
-    final cached = _cache[obj.num];
-    if (cached != null) return cached;
-    try {
-      return _derefUncached(obj);
-    } on PdfParseException {
-      rethrow;
-    } catch (e) {
-      throw PdfParseException('Failed to resolve object ${obj.num}: $e');
+    var cur = obj ?? const PdfNull();
+    for (var hops = 0; hops < 16 && cur is PdfRef; hops++) {
+      final ref = cur;
+      final cached = _cache[ref.num];
+      if (cached != null) {
+        cur = cached;
+        continue;
+      }
+      try {
+        cur = _derefUncached(ref);
+      } on PdfParseException {
+        rethrow;
+      } catch (e) {
+        throw PdfParseException('Failed to resolve object ${ref.num}: $e');
+      }
     }
+    if (cur is PdfRef) {
+      throw PdfParseException('Indirect reference chain too deep (${cur.num})');
+    }
+    return cur;
   }
 
   PdfObject _derefUncached(PdfRef obj) {
-    final entry = _entries[obj.num];
-    if (entry == null) {
-      throw PdfParseException('Object ${obj.num} not in xref');
+    if (!_resolving.add(obj.num)) {
+      throw PdfParseException('Cyclic reference to object ${obj.num}');
     }
-    late final PdfObject result;
-    if (entry.offset != null) {
-      final c = _Cursor(_bytes)..pos = entry.offset!;
-      _parseAsciiInt(c); // obj num
-      _parseAsciiInt(c); // gen
-      c.expect('obj');
-      result = _parseObject(c);
-    } else {
-      final objs = _objStmObjects(entry.streamObjNum!);
-      result = objs[entry.streamIndex!];
+    try {
+      final entry = _entries[obj.num];
+      if (entry == null) {
+        throw PdfParseException('Object ${obj.num} not in xref');
+      }
+      late final PdfObject result;
+      if (entry.offset != null) {
+        if (entry.offset! < 0 || entry.offset! >= _bytes.length) {
+          throw PdfParseException(
+              'Object ${obj.num} offset ${entry.offset} out of bounds');
+        }
+        final c = _Cursor(_bytes)..pos = entry.offset!;
+        _parseAsciiInt(c); // obj num
+        _parseAsciiInt(c); // gen
+        c.expect('obj');
+        result = _parseObject(c);
+      } else {
+        final objs = _objStmObjects(entry.streamObjNum!);
+        final idx = entry.streamIndex!;
+        if (idx < 0 || idx >= objs.length) {
+          throw PdfParseException(
+              'Object ${obj.num} stream index $idx out of bounds');
+        }
+        result = objs[idx];
+      }
+      _cache[obj.num] = result;
+      return result;
+    } finally {
+      _resolving.remove(obj.num);
     }
-    _cache[obj.num] = result;
-    return result;
   }
 
   List<PdfObject> _objStmObjects(int stmNum) {
@@ -482,34 +547,67 @@ class PdfParser {
     return root;
   }
 
-  /// All page dictionaries in document order.
+  /// All page dictionaries in document order, with inheritable attributes
+  /// (/MediaBox, /CropBox, /Rotate) merged from parent /Pages nodes.
   List<PdfDict> get pages {
     final pagesRef = catalog['Pages'];
     final pagesDict = deref(pagesRef);
     if (pagesDict is! PdfDict) throw PdfParseException('No /Pages tree');
     final result = <PdfDict>[];
-    void walk(PdfObject node) {
+    final visitedRefs = <int>{};
+    final visitedDicts = Set<PdfDict>.identity();
+
+    void walk(
+      PdfObject node, {
+      PdfObject? mediaBox,
+      PdfObject? cropBox,
+      PdfObject? rotate,
+    }) {
+      if (node is PdfRef && !visitedRefs.add(node.num)) return;
       final d = deref(node);
-      if (d is! PdfDict) return;
+      if (d is! PdfDict || !visitedDicts.add(d)) return;
+
+      final nextMediaBox = d['MediaBox'] ?? mediaBox;
+      final nextCropBox = d['CropBox'] ?? cropBox;
+      final nextRotate = d['Rotate'] ?? rotate;
+
       if (d.nameValue('Type') == 'Page') {
-        result.add(d);
+        final merged = Map<String, PdfObject>.of(d.entries);
+        if (nextMediaBox != null) merged.putIfAbsent('MediaBox', () => nextMediaBox);
+        if (nextCropBox != null) merged.putIfAbsent('CropBox', () => nextCropBox);
+        if (nextRotate != null) merged.putIfAbsent('Rotate', () => nextRotate);
+        result.add(merged.length == d.entries.length ? d : PdfDict(merged));
         return;
       }
       final kids = deref(d['Kids']);
       if (kids is PdfArray) {
         for (final k in kids.items) {
-          walk(k);
+          walk(
+            k,
+            mediaBox: nextMediaBox,
+            cropBox: nextCropBox,
+            rotate: nextRotate,
+          );
         }
       }
     }
 
-    walk(pagesDict);
+    if (pagesRef != null) {
+      walk(pagesRef);
+    } else {
+      walk(pagesDict);
+    }
     return result;
   }
 
   // ------------------------------------------------------------- objects
 
-  PdfObject _parseObject(_Cursor c) {
+  static const _maxObjectDepth = 128;
+
+  PdfObject _parseObject(_Cursor c, [int depth = 0]) {
+    if (depth > _maxObjectDepth) {
+      throw PdfParseException('PDF object nesting depth exceeded');
+    }
     c.skipWhitespaceAndComments();
     if (c.eof) throw PdfParseException('Unexpected EOF');
     final ch = c.peek();
@@ -518,11 +616,11 @@ class PdfParser {
     if (ch == 60) {
       // <</hex
       if (c.pos + 1 < c.bytes.length && c.bytes[c.pos + 1] == 60) {
-        return _parseDict(c);
+        return _parseDict(c, depth);
       }
       return _parseHexString(c);
     }
-    if (ch == 91) return _parseArray(c); // [
+    if (ch == 91) return _parseArray(c, depth); // [
     if (ch == 47) return _parseName(c); // /
     if (ch == 62) throw PdfParseException('Unexpected >> at ${c.pos}');
 
@@ -591,8 +689,17 @@ class PdfParser {
       c.read();
       if (ch == 35) {
         // #XX hex escape
-        final hex = String.fromCharCodes([c.read(), c.read()]);
-        sb.writeCharCode(int.parse(hex, radix: 16));
+        final h1 = c.read();
+        final h2 = c.read();
+        if (h1 < 0 || h2 < 0) {
+          throw PdfParseException('Truncated # escape in name at ${c.pos}');
+        }
+        final hex = String.fromCharCodes([h1, h2]);
+        final val = int.tryParse(hex, radix: 16);
+        if (val == null) {
+          throw PdfParseException('Bad # escape "$hex" in name');
+        }
+        sb.writeCharCode(val);
       } else {
         sb.writeCharCode(ch);
       }
@@ -608,6 +715,7 @@ class PdfParser {
       final ch = c.read();
       if (ch == 92) {
         // escape
+        if (c.eof) throw PdfParseException('Unterminated literal string');
         final e = c.read();
         switch (e) {
           case 110:
@@ -699,7 +807,7 @@ class PdfParser {
     throw PdfParseException('Bad hex char at stream');
   }
 
-  PdfArray _parseArray(_Cursor c) {
+  PdfArray _parseArray(_Cursor c, int depth) {
     c.expect('[');
     final items = <PdfObject>[];
     while (true) {
@@ -708,12 +816,12 @@ class PdfParser {
         c.read();
         break;
       }
-      items.add(_parseObject(c));
+      items.add(_parseObject(c, depth + 1));
     }
     return PdfArray(items);
   }
 
-  PdfObject _parseDict(_Cursor c) {
+  PdfObject _parseDict(_Cursor c, int depth) {
     c.expect('<<');
     final entries = <String, PdfObject>{};
     while (true) {
@@ -723,7 +831,7 @@ class PdfParser {
         break;
       }
       final key = _parseName(c);
-      final value = _parseObject(c);
+      final value = _parseObject(c, depth + 1);
       entries[key.name] = value;
     }
     // A stream follows its dict directly: "... >> stream".
@@ -752,6 +860,9 @@ class PdfParser {
       if (lenObj is PdfNumber) length = lenObj.asInt;
     }
     if (length == null) throw PdfParseException('Stream without /Length');
+    if (length < 0 || start + length > _bytes.length) {
+      throw PdfParseException('Invalid stream /Length $length');
+    }
     c.pos = start + length;
     c.skipWhitespaceAndComments();
     c.expect('endstream');

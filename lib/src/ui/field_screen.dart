@@ -1,24 +1,26 @@
-import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:uuid/uuid.dart';
 
-import 'app_scope.dart';
-import '../geopdf/georef.dart';
+import '../formatters.dart';
 import '../models.dart';
+import '../services.dart';
 import '../theme.dart';
 import '../waypoint_averaging.dart';
+import 'app_scope.dart';
 import 'average_waypoint_sheet.dart';
 import 'settings_screen.dart';
 
 const _uuid = Uuid();
 
-/// Field tools like the approved mockup: a header, a tool launcher list
-/// (my location, add waypoint, measure, record track), then the saved
-/// waypoints and measurements.
+/// Field tools: tool launcher (my location, add waypoint, average waypoint,
+/// measure, record track), partial-track recovery card, and saved items.
 class FieldScreen extends StatefulWidget {
   const FieldScreen({
     super.key,
     required this.onGoToGps,
     required this.onMeasure,
+    this.onJumpToPoint,
   });
 
   /// Switch to the Map tab and center on GPS.
@@ -27,57 +29,44 @@ class FieldScreen extends StatefulWidget {
   /// Switch to the Map tab in measure mode.
   final VoidCallback onMeasure;
 
+  /// Switch to the Map tab centered on a saved point.
+  final void Function(double lon, double lat)? onJumpToPoint;
+
   @override
   State<FieldScreen> createState() => FieldScreenState();
 }
 
 /// Asks for a name, prefilled with [hint]. Save stays disabled while the
 /// name is empty, so waypoints and tracks can never be saved unnamed.
-Future<String?> askFieldName(BuildContext context, String hint) {
-  final ctrl = TextEditingController(text: hint);
-  var canSave = hint.trim().isNotEmpty;
-  return showDialog<String>(
-    context: context,
-    builder: (ctx) => StatefulBuilder(
-      builder: (ctx, setDialogState) => AlertDialog(
-        title: const Text('Name'),
-        content: TextField(
-          controller: ctrl,
-          autofocus: true,
-          decoration: const InputDecoration(hintText: 'Name'),
-          onChanged: (v) =>
-              setDialogState(() => canSave = v.trim().isNotEmpty),
-        ),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: const Text('Cancel')),
-          FilledButton(
-            onPressed: canSave
-                ? () => Navigator.pop(ctx, ctrl.text.trim())
-                : null,
-            child: const Text('Save'),
-          ),
-        ],
-      ),
-    ),
-  );
-}
+Future<String?> askFieldName(BuildContext context, String hint) =>
+    showNameDialog(context, title: 'Name', hint: hint);
 
 class FieldScreenState extends State<FieldScreen> {
   List<Waypoint> _waypoints = [];
   List<Measurement> _measurements = [];
   bool _loading = true;
+  bool _gpsBusy = false;
+  late final SettingsService _settings;
 
   @override
   void initState() {
     super.initState();
+    _settings = AppScope.of(context).settings..addListener(_onSettingsChanged);
     _reload();
   }
 
+  @override
+  void dispose() {
+    _settings.removeListener(_onSettingsChanged);
+    super.dispose();
+  }
+
+  void _onSettingsChanged() {
+    if (mounted) setState(() {});
+  }
+
   /// Reload lists from disk. Called by the home shell when the Field tab
-  /// becomes visible, so waypoints added elsewhere (e.g. the map's
-  /// crosshair mode) show up immediately.
+  /// becomes visible.
   Future<void> refresh() => _reload();
 
   Future<void> _reload() async {
@@ -93,9 +82,6 @@ class FieldScreenState extends State<FieldScreen> {
     }
   }
 
-  /// Saves waypoints, showing an error if the write fails instead of
-  /// failing silently. Returns false when the save failed, so callers
-  /// can stop before announcing success or reloading stale state.
   Future<bool> _saveWaypoints(List<Waypoint> wps) async {
     try {
       await AppScope.of(context).fieldData.saveWaypoints(wps);
@@ -112,7 +98,6 @@ class FieldScreenState extends State<FieldScreen> {
     }
   }
 
-  /// Same as [_saveWaypoints] for measurements.
   Future<bool> _saveMeasurements(List<Measurement> ms) async {
     try {
       await AppScope.of(context).fieldData.saveMeasurements(ms);
@@ -130,31 +115,42 @@ class FieldScreenState extends State<FieldScreen> {
   }
 
   Future<void> _addWaypointAtGps() async {
-    final scope = AppScope.of(context);
-    final pos = await scope.locationService.currentPosition();
-    if (pos == null) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('No GPS fix yet')),
-        );
+    if (_gpsBusy) return;
+    setState(() => _gpsBusy = true);
+    try {
+      final scope = AppScope.of(context);
+      final pos = await scope.locationService.currentPosition(
+        maxLastKnownAge: const Duration(seconds: 10),
+      );
+      if (pos == null) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('No GPS fix yet')),
+          );
+        }
+        return;
       }
-      return;
+      if (!mounted) return;
+      final name =
+          await askFieldName(context, 'Waypoint ${_waypoints.length + 1}');
+      if (name == null || name.isEmpty || !mounted) return;
+      final wps = List<Waypoint>.of(_waypoints)
+        ..add(Waypoint(
+          id: _uuid.v4(),
+          name: name,
+          longitude: pos.longitude,
+          latitude: pos.latitude,
+        ));
+      if (!await _saveWaypoints(wps)) return;
+      await _reload();
+    } finally {
+      if (mounted) setState(() => _gpsBusy = false);
     }
-    if (!mounted) return;
-    final name = await askFieldName(context, 'Waypoint ${_waypoints.length + 1}');
-    if (name == null || name.isEmpty) return;
-    final wps = List<Waypoint>.of(_waypoints)
-      ..add(Waypoint(
-        id: _uuid.v4(),
-        name: name,
-        longitude: pos.longitude,
-        latitude: pos.latitude,
-      ));
-    if (!await _saveWaypoints(wps)) return;
-    await _reload();
   }
 
   Future<void> _averageWaypoint() async {
+    if (_gpsBusy) return;
+    setState(() => _gpsBusy = true);
     final scope = AppScope.of(context);
     final averager = WaypointAverager(scope.locationService);
     try {
@@ -162,7 +158,7 @@ class FieldScreenState extends State<FieldScreen> {
       if (result == null || !mounted) return;
       final name =
           await askFieldName(context, 'Waypoint ${_waypoints.length + 1}');
-      if (name == null || name.isEmpty) return;
+      if (name == null || name.isEmpty || !mounted) return;
       final wps = List<Waypoint>.of(_waypoints)
         ..add(Waypoint(
           id: _uuid.v4(),
@@ -176,6 +172,7 @@ class FieldScreenState extends State<FieldScreen> {
       await _reload();
     } finally {
       averager.dispose();
+      if (mounted) setState(() => _gpsBusy = false);
     }
   }
 
@@ -215,14 +212,75 @@ class FieldScreenState extends State<FieldScreen> {
     if (mounted) setState(() {});
   }
 
+  Future<void> _savePartialTrack() async {
+    final scope = AppScope.of(context);
+    final recorder = scope.trackRecorder;
+    final name = await askFieldName(
+        context, 'Track ${DateTime.now().toIso8601String().substring(0, 10)}');
+    if (name == null || name.isEmpty || !mounted) return;
+    final track = await recorder.savePartial(name);
+    if (track != null) {
+      final ms = await scope.fieldData.measurements();
+      ms.add(track);
+      if (await _saveMeasurements(ms) && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Partial track saved')),
+        );
+      }
+    } else if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Track too short — discarded')),
+      );
+    }
+    await _reload();
+  }
+
+  Future<void> _exportFieldData(String format) async {
+    if (_waypoints.isEmpty && _measurements.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('No waypoints or measurements to export')),
+      );
+      return;
+    }
+    final content = format == 'gpx'
+        ? exportFieldDataAsGpx(_waypoints, _measurements)
+        : exportFieldDataAsGeoJson(_waypoints, _measurements);
+    await Clipboard.setData(ClipboardData(text: content));
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            '${format == 'gpx' ? 'GPX' : 'GeoJSON'} copied to clipboard',
+          ),
+        ),
+      );
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final scope = AppScope.of(context);
     final recorder = scope.trackRecorder;
+    final coordFormat = scope.settings.coordFormat;
     return Scaffold(
       appBar: AppBar(
         title: const Text('Field tools'),
         actions: [
+          PopupMenuButton<String>(
+            icon: const Icon(Icons.share_outlined),
+            tooltip: 'Export field data',
+            onSelected: _exportFieldData,
+            itemBuilder: (_) => const [
+              PopupMenuItem(
+                value: 'gpx',
+                child: Text('Export GPX (copy)'),
+              ),
+              PopupMenuItem(
+                value: 'geojson',
+                child: Text('Export GeoJSON (copy)'),
+              ),
+            ],
+          ),
           IconButton(
             icon: const Icon(Icons.settings_outlined),
             tooltip: 'Settings',
@@ -243,12 +301,11 @@ class FieldScreenState extends State<FieldScreen> {
           : ListView(
               padding: const EdgeInsets.fromLTRB(16, 4, 16, 96),
               children: [
-                // Header card like the mockup.
                 Container(
                   padding: const EdgeInsets.all(20),
-                  decoration: BoxDecoration(
+                  decoration: const BoxDecoration(
                     color: PatokTheme.accent,
-                    borderRadius: const BorderRadius.only(
+                    borderRadius: BorderRadius.only(
                       topLeft: Radius.circular(22),
                       topRight: Radius.circular(22),
                       bottomLeft: Radius.circular(22),
@@ -318,7 +375,46 @@ class FieldScreenState extends State<FieldScreen> {
                     );
                   },
                 ),
-                // Tool launcher like the mockup.
+                // Interrupted/unsaved partial track recovery card.
+                ValueListenableBuilder<bool>(
+                  valueListenable: recorder.hasUnsavedTrack,
+                  builder: (context, unsaved, _) {
+                    if (!unsaved || recorder.isRecording.value) {
+                      return const SizedBox.shrink();
+                    }
+                    return Container(
+                      margin: const EdgeInsets.only(bottom: 12),
+                      padding: const EdgeInsets.all(14),
+                      decoration: BoxDecoration(
+                        color: Colors.amber.withValues(alpha: 0.14),
+                        borderRadius: BorderRadius.circular(14),
+                        border: Border.all(
+                            color: Colors.amber.withValues(alpha: 0.45)),
+                      ),
+                      child: Row(
+                        children: [
+                          const Icon(Icons.warning_amber_rounded,
+                              color: Colors.amber, size: 20),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Text(
+                              'Unsaved track (${recorder.pointCount.value} pts)',
+                              style: Theme.of(context).textTheme.titleSmall,
+                            ),
+                          ),
+                          TextButton(
+                            onPressed: () => recorder.discardPartial(),
+                            child: const Text('Discard'),
+                          ),
+                          FilledButton(
+                            onPressed: _savePartialTrack,
+                            child: const Text('Save'),
+                          ),
+                        ],
+                      ),
+                    );
+                  },
+                ),
                 _ToolTile(
                   icon: Icons.my_location,
                   title: 'My location',
@@ -328,7 +424,9 @@ class FieldScreenState extends State<FieldScreen> {
                 _ToolTile(
                   icon: Icons.add_location_alt,
                   title: 'Add waypoint',
-                  subtitle: 'Note the current GPS position',
+                  subtitle: _gpsBusy
+                      ? 'Waiting for GPS fix…'
+                      : 'Note the current GPS position',
                   onTap: _addWaypointAtGps,
                 ),
                 _ToolTile(
@@ -358,8 +456,7 @@ class FieldScreenState extends State<FieldScreen> {
                   ),
                 ),
                 const SizedBox(height: 20),
-                _SectionHeader(
-                    'WAYPOINTS (${_waypoints.length})'),
+                _SectionHeader('WAYPOINTS (${_waypoints.length})'),
                 const SizedBox(height: 8),
                 if (_waypoints.isEmpty)
                   Text(
@@ -373,48 +470,51 @@ class FieldScreenState extends State<FieldScreen> {
                               color: PatokTheme.accent),
                           title: Text(w.name),
                           subtitle: Text(
-                            formatUtm(w.longitude, w.latitude) +
+                            formatCoords(w.longitude, w.latitude, coordFormat) +
                                 (w.note != null ? '\n${w.note}' : ''),
                           ),
+                          onTap: widget.onJumpToPoint == null
+                              ? null
+                              : () => widget.onJumpToPoint!(
+                                  w.longitude, w.latitude),
                           trailing: IconButton(
                             icon: const Icon(Icons.delete_outline),
                             onPressed: () async {
                               final messenger = ScaffoldMessenger.of(context);
                               final idx = _waypoints.indexOf(w);
-                              final wps =
-                                  List<Waypoint>.of(_waypoints)
-                                    ..removeWhere(
-                                        (e) => e.id == w.id);
+                              final wps = List<Waypoint>.of(_waypoints)
+                                ..removeWhere((e) => e.id == w.id);
                               if (!await _saveWaypoints(wps)) return;
                               await _reload();
                               messenger.showSnackBar(
-                                  SnackBar(
-                                    content: Text(
-                                        'Waypoint "${w.name}" deleted'),
-                                    action: SnackBarAction(
-                                      label: 'Undo',
-                                      onPressed: () async {
-                                        final restored =
-                                            List<Waypoint>.of(_waypoints)
-                                              ..insert(
-                                                  idx.clamp(
-                                                      0, _waypoints.length),
-                                                  w);
-                                        if (!await _saveWaypoints(restored)) {
-                                          return;
-                                        }
-                                        await _reload();
-                                      },
-                                    ),
+                                SnackBar(
+                                  content:
+                                      Text('Waypoint "${w.name}" deleted'),
+                                  action: SnackBarAction(
+                                    label: 'Undo',
+                                    onPressed: () async {
+                                      final restored =
+                                          List<Waypoint>.of(_waypoints);
+                                      if (!restored.any((e) => e.id == w.id)) {
+                                        restored.insert(
+                                          idx.clamp(0, restored.length),
+                                          w,
+                                        );
+                                      }
+                                      if (!await _saveWaypoints(restored)) {
+                                        return;
+                                      }
+                                      await _reload();
+                                    },
                                   ),
-                                );
+                                ),
+                              );
                             },
                           ),
                         ),
                       )),
                 const SizedBox(height: 16),
-                _SectionHeader(
-                    'MEASUREMENTS (${_measurements.length})'),
+                _SectionHeader('MEASUREMENTS (${_measurements.length})'),
                 const SizedBox(height: 8),
                 if (_measurements.isEmpty)
                   Text(
@@ -428,42 +528,44 @@ class FieldScreenState extends State<FieldScreen> {
                               color: PatokTheme.accent),
                           title: Text(m.name),
                           subtitle: Text(
-                              '${_fmtLen(m.lengthMeters)} • ${m.points.length} points'
-                              '${m.areaSqMeters != null ? ' • ${_fmtArea(m.areaSqMeters!)}' : ''}'),
+                            '${formatLength(m.lengthMeters)} • ${m.points.length} points'
+                            '${m.areaSqMeters != null ? ' • ${formatArea(m.areaSqMeters!)}' : ''}',
+                          ),
+                          onTap: widget.onJumpToPoint == null || m.points.isEmpty
+                              ? null
+                              : () => widget.onJumpToPoint!(
+                                  m.points.first[0], m.points.first[1]),
                           trailing: IconButton(
                             icon: const Icon(Icons.delete_outline),
                             onPressed: () async {
                               final messenger = ScaffoldMessenger.of(context);
                               final idx = _measurements.indexOf(m);
-                              final ms =
-                                  List<Measurement>.of(_measurements)
-                                    ..removeWhere(
-                                        (e) => e.id == m.id);
+                              final ms = List<Measurement>.of(_measurements)
+                                ..removeWhere((e) => e.id == m.id);
                               if (!await _saveMeasurements(ms)) return;
                               await _reload();
                               messenger.showSnackBar(
-                                  SnackBar(
-                                    content:
-                                        Text('"${m.name}" deleted'),
-                                    action: SnackBarAction(
-                                      label: 'Undo',
-                                      onPressed: () async {
-                                        final restored =
-                                            List<Measurement>.of(
-                                                    _measurements)
-                                              ..insert(
-                                                  idx.clamp(0,
-                                                      _measurements.length),
-                                                  m);
-                                        if (!await _saveMeasurements(
-                                            restored)) {
-                                          return;
-                                        }
-                                        await _reload();
-                                      },
-                                    ),
+                                SnackBar(
+                                  content: Text('"${m.name}" deleted'),
+                                  action: SnackBarAction(
+                                    label: 'Undo',
+                                    onPressed: () async {
+                                      final restored =
+                                          List<Measurement>.of(_measurements);
+                                      if (!restored.any((e) => e.id == m.id)) {
+                                        restored.insert(
+                                          idx.clamp(0, restored.length),
+                                          m,
+                                        );
+                                      }
+                                      if (!await _saveMeasurements(restored)) {
+                                        return;
+                                      }
+                                      await _reload();
+                                    },
                                   ),
-                                );
+                                ),
+                              );
                             },
                           ),
                         ),
@@ -472,14 +574,6 @@ class FieldScreenState extends State<FieldScreen> {
             ),
     );
   }
-
-  String _fmtLen(double m) => m < 1000
-      ? '${m.toStringAsFixed(1)} m'
-      : '${(m / 1000).toStringAsFixed(2)} km';
-
-  String _fmtArea(double sqm) => sqm < 10000
-      ? '${sqm.toStringAsFixed(0)} m²'
-      : '${(sqm / 10000).toStringAsFixed(2)} ha';
 }
 
 class _SectionHeader extends StatelessWidget {

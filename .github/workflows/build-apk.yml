@@ -3,9 +3,6 @@ name: Build APK
 on:
   push:
     tags: ['v*']
-    paths-ignore:
-      - '**/*.md'
-      - 'docs/**'
   workflow_dispatch:
     inputs:
       build_mode:
@@ -42,6 +39,12 @@ jobs:
       - name: Install dependencies
         run: flutter pub get
 
+      - name: Analyze
+        run: flutter analyze
+
+      - name: Test
+        run: flutter test
+
       - name: Decode release keystore
         env:
           KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -49,8 +52,16 @@ jobs:
           KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
         run: |
           if [ -z "$KEYSTORE_BASE64" ]; then
+            if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+              echo "::error::ANDROID_KEYSTORE_BASE64 is required for tagged releases."
+              exit 1
+            fi
             echo "No release keystore secret configured; signing with debug keys."
             exit 0
+          fi
+          if [ -z "$KEYSTORE_PASSWORD" ] || [ -z "$KEY_ALIAS" ]; then
+            echo "::error::ANDROID_KEYSTORE_PASSWORD and ANDROID_KEY_ALIAS must be set when ANDROID_KEYSTORE_BASE64 is provided."
+            exit 1
           fi
           echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
           {
@@ -63,8 +74,10 @@ jobs:
       - name: Build APK
         run: |
           MODE="${{ github.event.inputs.build_mode || 'release' }}"
+          set +e
           flutter build apk --$MODE --target-platform android-arm64 > "$RUNNER_TEMP/flutter-build.log" 2>&1
           code=$?
+          set -e
           cat "$RUNNER_TEMP/flutter-build.log"
           exit $code
 
@@ -108,6 +121,18 @@ jobs:
           fi
           echo "Found APK: $apk ($(( $(stat -c%s "$apk") / 1024 / 1024 )) MB)"
           echo "apk_path=$apk" >> "$GITHUB_OUTPUT"
+
+      - name: Verify APK signature
+        if: success() && startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          apk="${{ steps.apk.outputs.apk_path }}"
+          certs=$(keytool -printcert -jarfile "$apk")
+          echo "$certs"
+          if echo "$certs" | grep -qi "CN=Android Debug"; then
+            echo "::error::Refusing to publish an APK signed with debug keys."
+            exit 1
+          fi
 
       - name: Upload APK artifact
         if: success()

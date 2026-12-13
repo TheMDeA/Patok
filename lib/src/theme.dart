@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 /// Patok design system: field-dark theme with a hi-vis orange accent
 /// ("survey-vest energy"). Built for outdoor readability.

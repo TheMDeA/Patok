@@ -7,7 +7,7 @@ import 'pdf_model.dart';
 import 'pdf_parser.dart';
 
 /// Fits an affine transform `u = a*x + b*y + c`, `v = d*x + e*y + f`
-/// through point pairs using least squares (min 3 non-collinear points).
+/// through point pairs using centered least squares (min 3 non-collinear points).
 ///
 /// Returns [a, b, c, d, e, f].
 List<double> fitAffine(
@@ -17,19 +17,32 @@ List<double> fitAffine(
   if (src.length != dst.length || src.length < 3) {
     throw ArgumentError('Need at least 3 point pairs');
   }
-  // Normal equations: (M^T M) p = M^T q, with M rows [x, y, 1].
-  double sxx = 0, sxy = 0, sx = 0, syy = 0, sy = 0, n = 0;
-  double sxu = 0, syu = 0, su = 0; // for u
-  double sxv = 0, syv = 0, sv = 0; // for v
+  // Center src and dst around their centroids to keep the normal equations
+  // well-conditioned even when coordinates are large (e.g. UTM eastings).
+  final n = src.length.toDouble();
+  double mx = 0, my = 0, mu = 0, mv = 0;
   for (var i = 0; i < src.length; i++) {
-    final x = src[i].x, y = src[i].y;
-    final u = dst[i].x, v = dst[i].y;
+    mx += src[i].x;
+    my += src[i].y;
+    mu += dst[i].x;
+    mv += dst[i].y;
+  }
+  mx /= n;
+  my /= n;
+  mu /= n;
+  mv /= n;
+
+  double sxx = 0, sxy = 0, sx = 0, syy = 0, sy = 0;
+  double sxu = 0, syu = 0, su = 0;
+  double sxv = 0, syv = 0, sv = 0;
+  for (var i = 0; i < src.length; i++) {
+    final x = src[i].x - mx, y = src[i].y - my;
+    final u = dst[i].x - mu, v = dst[i].y - mv;
     sxx += x * x;
     sxy += x * y;
     sx += x;
     syy += y * y;
     sy += y;
-    n += 1;
     sxu += x * u;
     syu += y * u;
     su += u;
@@ -39,13 +52,11 @@ List<double> fitAffine(
   }
   final abc = _solve3([sxx, sxy, sx, sxy, syy, sy, sx, sy, n], [sxu, syu, su]);
   final def = _solve3([sxx, sxy, sx, sxy, syy, sy, sx, sy, n], [sxv, syv, sv]);
-  final fit = [...abc, ...def];
-  // A least-squares solve on mis-paired or near-collinear points can
-  // return silently wrong coefficients (the solver only rejects
-  // near-singular systems). Check the fit actually passes through the
-  // control points, relative to the destination span so the test is
-  // scale-invariant. Exact fits (3 points, or consistent data) have
-  // ~0 residual; a wrong pairing is off by a large fraction of the span.
+  final a = abc[0], b = abc[1], c = mu + abc[2] - a * mx - b * my;
+  final d = def[0], e = def[1], f = mv + def[2] - d * mx - e * my;
+  final fit = [a, b, c, d, e, f];
+  // Check the fit actually passes through the control points, relative to the
+  // destination span so the test is scale-invariant.
   var maxResidual = 0.0;
   var minU = dst[0].x, maxU = dst[0].x, minV = dst[0].y, maxV = dst[0].y;
   for (var i = 0; i < src.length; i++) {
@@ -72,6 +83,8 @@ List<double> fitAffine(
 
 /// Solves a 3x3 linear system given row-major [m] and [rhs].
 List<double> _solve3(List<double> m, List<double> rhs) {
+  final maxDiag = math.max(m[0].abs(), math.max(m[4].abs(), m[8].abs()));
+  final tol = 1e-12 * math.max(1.0, maxDiag);
   // Gaussian elimination with partial pivoting.
   final a = [
     [m[0], m[1], m[2], rhs[0]],
@@ -83,7 +96,7 @@ List<double> _solve3(List<double> m, List<double> rhs) {
     for (var row = col + 1; row < 3; row++) {
       if (a[row][col].abs() > a[pivot][col].abs()) pivot = row;
     }
-    if (a[pivot][col].abs() < 1e-12) {
+    if (a[pivot][col].abs() < tol) {
       throw ArgumentError('Singular system: control points are collinear');
     }
     final tmp = a[col];
@@ -145,7 +158,7 @@ bool _looksNormalized(List<math.Point<double>> lpts) {
 /// * OGC/Adobe style: page /VP -> /Measure /Subtype /GEO
 ///   (GPTS lon/lat, LPTS page coords).
 /// * TerraGo style: page /LGIDict with /CTM (preferred) or /Registration,
-///   plus /Projection /WKT.
+///   plus /Projection /WKT (or /ProjectionType).
 class GeorefExtractor {
   GeorefExtractor(this._parser);
   final PdfParser _parser;
@@ -195,6 +208,43 @@ class GeorefExtractor {
     return result;
   }
 
+  /// Shifts a PDF user-space affine so (0, 0) corresponds to the page box
+  /// origin ([ox], [oy]) rather than raw PDF user origin (0, 0).
+  PageGeoref _shiftOrigin(PageGeoref g, double ox, double oy) {
+    if (ox == 0 && oy == 0) return g;
+    return PageGeoref(
+      pageIndex: g.pageIndex,
+      pageWidthPt: g.pageWidthPt,
+      pageHeightPt: g.pageHeightPt,
+      rotation: g.rotation,
+      kind: g.kind,
+      a: g.a,
+      b: g.b,
+      c: g.c + g.a * ox + g.b * oy,
+      d: g.d,
+      e: g.e,
+      f: g.f + g.d * ox + g.e * oy,
+      srcIsLonLat: g.srcIsLonLat,
+      srcWkt: g.srcWkt,
+      crsDescription: g.crsDescription,
+    );
+  }
+
+  static bool _isWgs84Geographic(String wkt) {
+    final upper = wkt.trimLeft().toUpperCase();
+    if (!upper.startsWith('GEOGCS')) return false;
+    if (upper.contains('WGS_1984') ||
+        upper.contains('WGS 84') ||
+        upper.contains('WGS84') ||
+        upper.contains('"4326"')) {
+      return true;
+    }
+    // Plain minimal GEOGCS without TOWGS84 or non-WGS84 datum cannot be
+    // usefully transformed; only treat explicit non-WGS84 datums as
+    // needing proj4.
+    return !upper.contains('DATUM[');
+  }
+
   PageGeoref? _extractPage(PdfDict page, int pageIndex) {
     // Failures of individual viewports / LGIDicts are collected here and
     // only reported if the page yields no georeferencing at all: a page
@@ -202,15 +252,35 @@ class GeorefExtractor {
     // imports cleanly.
     final attemptErrors = <String>[];
     final mediaBox = _deref(page['MediaBox']);
-    double w = 612, h = 792; // default Letter
+    double mx0 = 0, my0 = 0, mx1 = 612, my1 = 792; // default Letter
     if (mediaBox is PdfArray && mediaBox.items.length >= 4) {
       final n = mediaBox.numbers;
-      w = (n[2] - n[0]).abs();
-      h = (n[3] - n[1]).abs();
+      mx0 = math.min(n[0], n[2]);
+      mx1 = math.max(n[0], n[2]);
+      my0 = math.min(n[1], n[3]);
+      my1 = math.max(n[1], n[3]);
     }
-    final rotation = (_numberValue(page, 'Rotate')?.toInt() ?? 0) % 360;
+    var ox = mx0, oy = my0;
+    var w = mx1 - mx0, h = my1 - my0;
+    final cropBox = _deref(page['CropBox']);
+    if (cropBox is PdfArray && cropBox.items.length >= 4) {
+      final n = cropBox.numbers;
+      final cx0 = math.max(mx0, math.min(n[0], n[2]));
+      final cx1 = math.min(mx1, math.max(n[0], n[2]));
+      final cy0 = math.max(my0, math.min(n[1], n[3]));
+      final cy1 = math.min(my1, math.max(n[1], n[3]));
+      if (cx1 > cx0 && cy1 > cy0) {
+        ox = cx0;
+        oy = cy0;
+        w = cx1 - cx0;
+        h = cy1 - cy0;
+      }
+    }
+    final rotation = ((_numberValue(page, 'Rotate')?.toInt() ?? 0) % 360 + 360) % 360;
 
     // 1. OGC style: /VP viewports with /Measure /Subtype /GEO.
+    // Evaluate all valid viewports and keep the largest /BBox so an inset
+    // or locator map listed first doesn't shadow the main map.
     final vp = _deref(page['VP']);
     final vps = <PdfDict>[];
     if (vp is PdfArray) {
@@ -221,6 +291,7 @@ class GeorefExtractor {
     } else if (vp is PdfDict) {
       vps.add(vp);
     }
+    ({double area, PageGeoref georef})? bestOgc;
     for (final v in vps) {
       try {
         final measure = _deref(v['Measure']);
@@ -231,18 +302,36 @@ class GeorefExtractor {
         final lpts = _pairs(_numbers(_deref(measure['LPTS'])));
         if (gpts.length < 3 || lpts.length < 3) continue;
         final count = math.min(gpts.length, lpts.length);
-        // GPTS pairs are (latitude, longitude) per the geospatial PDF
-        // encoding; swap to (lon, lat) for the fit.
+
+        final gcs = _deref(measure['GCS']);
+        String? wkt;
+        String? desc;
+        String? gcsType;
+        if (gcs is PdfDict) {
+          wkt = _stringValue(gcs, 'WKT');
+          gcsType = _nameValue(gcs, 'Type');
+          final epsg = _numberValue(gcs, 'EPSG')?.toInt();
+          if (epsg != null) desc = 'EPSG:$epsg';
+        }
+        final isProjWkt = wkt != null &&
+            wkt.trimLeft().toUpperCase().startsWith('PROJCS');
+        final gptsOutOfLatLon =
+            gpts.any((p) => p.x.abs() > 90 || p.y.abs() > 180);
+        final projectedGpts =
+            (gcsType == 'PROJCS' || isProjWkt) && gptsOutOfLatLon;
+
+        // Geographic GPTS are (latitude, longitude) per ISO 32000; swap to
+        // (lon, lat). Projected PDF 2.0 GPTS are (easting, northing).
         final geo = <math.Point<double>>[
-          for (var i = 0; i < count; i++) math.Point(gpts[i].y, gpts[i].x),
+          for (var i = 0; i < count; i++)
+            projectedGpts
+                ? math.Point(gpts[i].x, gpts[i].y)
+                : math.Point(gpts[i].y, gpts[i].x),
         ];
         var fit = fitAffine(lpts.take(count).toList(), geo);
-        // LPTS are often normalized to the viewport /BBox (Avenza-style,
-        // values ~0..1) instead of being given in page points. Fold the
-        // page->LPTS normalization into the affine so the rest of the
-        // pipeline keeps working in page points.
+        double area = w * h;
         final bbox = _deref(v['BBox']);
-        if (bbox is PdfArray && _looksNormalized(lpts)) {
+        if (bbox is PdfArray) {
           final n = bbox.numbers;
           if (n.length >= 4) {
             final xlo = math.min(n[0], n[2]);
@@ -251,48 +340,66 @@ class GeorefExtractor {
             final yhi = math.max(n[1], n[3]);
             final bw = xhi - xlo, bh = yhi - ylo;
             if (bw > 0 && bh > 0) {
-              // LPTS y runs DOWN from the top of the viewport (yhi), not up
-              // from the bottom: verified against the north arrow and the
-              // control points of a real Avenza file (north = page-up).
-              fit = [
-                fit[0] / bw,
-                -fit[1] / bh,
-                fit[2] - fit[0] * xlo / bw + fit[1] * yhi / bh,
-                fit[3] / bw,
-                -fit[4] / bh,
-                fit[5] - fit[3] * xlo / bw + fit[4] * yhi / bh,
-              ];
+              area = bw * bh;
+              if (_looksNormalized(lpts)) {
+                // LPTS y runs DOWN from the top of the viewport (yhi), not up
+                // from the bottom: verified against real Avenza files.
+                fit = [
+                  fit[0] / bw,
+                  -fit[1] / bh,
+                  fit[2] - fit[0] * xlo / bw + fit[1] * yhi / bh,
+                  fit[3] / bw,
+                  -fit[4] / bh,
+                  fit[5] - fit[3] * xlo / bw + fit[4] * yhi / bh,
+                ];
+              }
             }
           }
         }
-        final gcs = _deref(measure['GCS']);
-        String? wkt;
-        String? desc;
-        if (gcs is PdfDict) {
-          wkt = _stringValue(gcs, 'WKT');
-          final epsg = _numberValue(gcs, 'EPSG')?.toInt();
-          if (epsg != null) desc = 'EPSG:$epsg';
+        var srcIsLonLat = true;
+        if (projectedGpts) {
+          if (wkt == null || wkt.isEmpty) {
+            throw PdfParseException(
+                'Projected OGC viewport is missing /GCS /WKT');
+          }
+          srcIsLonLat = false;
+        } else if (wkt != null && wkt.isNotEmpty && !_isWgs84Geographic(wkt)) {
+          // Verify proj4 can parse non-WGS84 geographic WKT before relying on it.
+          try {
+            _cachedProjection(wkt);
+            srcIsLonLat = false;
+          } catch (_) {
+            srcIsLonLat = true;
+          }
         }
-        return PageGeoref(
-          pageIndex: pageIndex,
-          pageWidthPt: w,
-          pageHeightPt: h,
-          rotation: rotation,
-          kind: GeorefKind.ogc,
-          a: fit[0],
-          b: fit[1],
-          c: fit[2],
-          d: fit[3],
-          e: fit[4],
-          f: fit[5],
-          srcIsLonLat: true,
-          srcWkt: wkt,
-          crsDescription: desc ?? 'WGS 84',
+        final cand = _shiftOrigin(
+          PageGeoref(
+            pageIndex: pageIndex,
+            pageWidthPt: w,
+            pageHeightPt: h,
+            rotation: rotation,
+            kind: GeorefKind.ogc,
+            a: fit[0],
+            b: fit[1],
+            c: fit[2],
+            d: fit[3],
+            e: fit[4],
+            f: fit[5],
+            srcIsLonLat: srcIsLonLat,
+            srcWkt: wkt,
+            crsDescription: desc ?? 'WGS 84',
+          ),
+          ox,
+          oy,
         );
+        if (bestOgc == null || area > bestOgc.area) {
+          bestOgc = (area: area, georef: cand);
+        }
       } catch (e) {
         attemptErrors.add('viewport: $e');
       }
     }
+    if (bestOgc != null) return bestOgc.georef;
 
     // 2. TerraGo style: /LGIDict.
     final lgiObj = _deref(page['LGIDict']);
@@ -305,75 +412,171 @@ class GeorefExtractor {
     } else if (lgiObj is PdfDict) {
       lgis.add(lgiObj);
     }
+    ({double area, PageGeoref georef})? bestLgi;
     for (final lgi in lgis) {
       try {
         String? wkt;
         String? desc;
+        bool srcIsLonLat = false;
         final proj = _deref(lgi['Projection']);
         if (proj is PdfDict) {
           wkt = _stringValue(proj, 'WKT');
           desc = _describeTerraGoProjection(proj);
+          if (wkt == null || wkt.isEmpty) {
+            final resolved = _synthesizeTerraGoProj(proj);
+            srcIsLonLat = resolved.$1;
+            wkt = resolved.$2;
+          }
+        }
+        if (!srcIsLonLat && (wkt == null || wkt.isEmpty)) {
+          throw PdfParseException(
+              'TerraGo /LGIDict projection is missing /WKT');
+        }
+
+        double lgiArea = w * h;
+        final neat = _deref(lgi['Neatline']);
+        if (neat is PdfArray && neat.items.length >= 4) {
+          final pts = _pairs(neat.numbers);
+          if (pts.length >= 3) {
+            var minX = pts[0].x, maxX = pts[0].x;
+            var minY = pts[0].y, maxY = pts[0].y;
+            for (final p in pts) {
+              minX = math.min(minX, p.x);
+              maxX = math.max(maxX, p.x);
+              minY = math.min(minY, p.y);
+              maxY = math.max(maxY, p.y);
+            }
+            lgiArea = (maxX - minX) * (maxY - minY);
+          }
         }
 
         final ctmObj = _deref(lgi['CTM']);
         if (ctmObj is PdfArray && ctmObj.items.length == 6) {
-          // /CTM takes precedence: direct PDF user-space -> projected affine.
+          // /CTM is PDF matrix [a b c d e f]:
+          // sx = m[0]*x + m[2]*y + m[4], sy = m[1]*x + m[3]*y + m[5].
           final m = ctmObj.numbers;
-          return PageGeoref(
-            pageIndex: pageIndex,
-            pageWidthPt: w,
-            pageHeightPt: h,
-            rotation: rotation,
-            kind: GeorefKind.terraGo,
-            a: m[0],
-            b: m[1],
-            c: m[4],
-            d: m[2],
-            e: m[3],
-            f: m[5],
-            srcIsLonLat: false,
-            srcWkt: wkt,
-            crsDescription: desc,
-          );
-        }
-
-        final regObj = _deref(lgi['Registration']);
-        if (regObj is PdfArray) {
-          final nums = regObj.numbers;
-          if (nums.length >= 16 && nums.length % 4 == 0) {
-            final src = <math.Point<double>>[];
-            final dst = <math.Point<double>>[];
-            for (var i = 0; i < nums.length; i += 4) {
-              src.add(math.Point(nums[i], nums[i + 1]));
-              dst.add(math.Point(nums[i + 2], nums[i + 3]));
-            }
-            final fit = fitAffine(src, dst);
-            return PageGeoref(
+          final cand = _shiftOrigin(
+            PageGeoref(
               pageIndex: pageIndex,
               pageWidthPt: w,
               pageHeightPt: h,
               rotation: rotation,
               kind: GeorefKind.terraGo,
-              a: fit[0],
-              b: fit[1],
-              c: fit[2],
-              d: fit[3],
-              e: fit[4],
-              f: fit[5],
-              srcIsLonLat: false,
+              a: m[0],
+              b: m[2],
+              c: m[4],
+              d: m[1],
+              e: m[3],
+              f: m[5],
+              srcIsLonLat: srcIsLonLat,
               srcWkt: wkt,
               crsDescription: desc,
+            ),
+            ox,
+            oy,
+          );
+          if (bestLgi == null || lgiArea > bestLgi.area) {
+            bestLgi = (area: lgiArea, georef: cand);
+          }
+          continue;
+        }
+
+        final regObj = _deref(lgi['Registration']);
+        if (regObj is PdfArray) {
+          final (src, dst) = _extractRegistrationPairs(regObj);
+          if (src.length >= 3) {
+            final fit = fitAffine(src, dst);
+            final cand = _shiftOrigin(
+              PageGeoref(
+                pageIndex: pageIndex,
+                pageWidthPt: w,
+                pageHeightPt: h,
+                rotation: rotation,
+                kind: GeorefKind.terraGo,
+                a: fit[0],
+                b: fit[1],
+                c: fit[2],
+                d: fit[3],
+                e: fit[4],
+                f: fit[5],
+                srcIsLonLat: srcIsLonLat,
+                srcWkt: wkt,
+                crsDescription: desc,
+              ),
+              ox,
+              oy,
             );
+            if (bestLgi == null || lgiArea > bestLgi.area) {
+              bestLgi = (area: lgiArea, georef: cand);
+            }
           }
         }
       } catch (e) {
         attemptErrors.add('LGIDict: $e');
       }
     }
+    if (bestLgi != null) return bestLgi.georef;
     if (attemptErrors.isNotEmpty) {
       pageErrors.add('Page ${pageIndex + 1}: ${attemptErrors.join('; ')}');
     }
     return null;
+  }
+
+  /// Extracts (src, dst) point pairs from either a flat `/Registration`
+  /// array `[x y X Y ...]` or nested quadruples `[[x y X Y] ...]`.
+  (List<math.Point<double>>, List<math.Point<double>>) _extractRegistrationPairs(
+    PdfArray regObj,
+  ) {
+    final src = <math.Point<double>>[];
+    final dst = <math.Point<double>>[];
+    if (regObj.items.isNotEmpty && _deref(regObj.items.first) is PdfArray) {
+      for (final item in regObj.items) {
+        final pair = _deref(item);
+        if (pair is! PdfArray) continue;
+        final n = pair.numbers;
+        if (n.length >= 4) {
+          src.add(math.Point(n[0], n[1]));
+          dst.add(math.Point(n[2], n[3]));
+        }
+      }
+      return (src, dst);
+    }
+    final nums = regObj.numbers;
+    if (nums.length >= 12 && nums.length % 4 == 0) {
+      for (var i = 0; i < nums.length; i += 4) {
+        src.add(math.Point(nums[i], nums[i + 1]));
+        dst.add(math.Point(nums[i + 2], nums[i + 3]));
+      }
+    }
+    return (src, dst);
+  }
+
+  /// Synthesizes a proj4 string (or geographic flag) from TerraGo's legacy
+  /// `/ProjectionType` / `/Zone` / `/Hemisphere` keys when `/WKT` is absent.
+  (bool srcIsLonLat, String? wkt) _synthesizeTerraGoProj(PdfDict proj) {
+    final type = (_stringValue(proj, 'ProjectionType') ??
+            _nameValue(proj, 'ProjectionType'))
+        ?.toUpperCase();
+    if (type == 'GE' || type == 'GEOGRAPHIC') {
+      return (true, null);
+    }
+    if (type == 'UT' || type == 'UTM') {
+      final zone = _numberValue(proj, 'Zone')?.toInt();
+      if (zone != null && zone >= 1 && zone <= 60) {
+        final hemi = (_stringValue(proj, 'Hemisphere') ??
+                _nameValue(proj, 'Hemisphere') ??
+                '')
+            .toUpperCase();
+        final fn = _numberValue(proj, 'FalseNorthing');
+        final south = hemi.startsWith('S') || (fn != null && fn > 5000000);
+        return (
+          false,
+          '+proj=utm +zone=$zone +datum=WGS84 +units=m +no_defs'
+              '${south ? ' +south' : ''}',
+        );
+      }
+    }
+    throw PdfParseException('TerraGo /LGIDict projection is missing /WKT');
   }
 
   String? _describeTerraGoProjection(PdfDict proj) {
@@ -548,10 +751,13 @@ math.Point<double> toLonLat(double sx, double sy, String? wkt) {
 }
 
 /// Formats a lon/lat as UTM (e.g. "50S 412300mE 9234500mN").
-/// Falls back to a lat/lon string when the transform fails.
+/// Falls back to a lat/lon string when the transform fails or outside UTM range.
 String formatUtm(double lon, double lat) {
+  if (!lon.isFinite || !lat.isFinite || lat < -80 || lat > 84) {
+    return '${lat.toStringAsFixed(5)}, ${lon.toStringAsFixed(5)}';
+  }
   try {
-    final zone = ((lon + 180) / 6).floor() + 1;
+    final zone = (((lon + 180) / 6).floor() + 1).clamp(1, 60);
     final south = lat < 0;
     final proj = _cachedProjection(
       '+proj=utm +zone=$zone +datum=WGS84 +units=m +no_defs'
@@ -561,6 +767,9 @@ String formatUtm(double lon, double lat) {
       proj,
       proj4.Point(x: lon, y: lat),
     );
+    if (!p.x.isFinite || !p.y.isFinite) {
+      return '${lat.toStringAsFixed(5)}, ${lon.toStringAsFixed(5)}';
+    }
     final hemi = south ? 'S' : 'N';
     return '$zone$hemi ${p.x.toStringAsFixed(0)}mE '
         '${p.y.toStringAsFixed(0)}mN';
@@ -570,8 +779,9 @@ String formatUtm(double lon, double lat) {
 }
 
 /// Geodesic polygon area in square meters for (lon, lat) vertices.
-/// Equirectangular projection around the centroid + shoelace — accurate
-/// well beyond field-measurement sizes. Returns 0 for < 3 vertices.
+/// Equirectangular projection centered on the first vertex + shoelace —
+/// eliminates catastrophic float cancellation on small parcels.
+/// Returns 0 for < 3 vertices.
 double polygonAreaSqMeters(List<List<double>> lonLat) {
   if (lonLat.length < 3) return 0;
   var latSum = 0.0;
@@ -581,14 +791,16 @@ double polygonAreaSqMeters(List<List<double>> lonLat) {
   final cosLat = math.cos(latSum / lonLat.length * math.pi / 180);
   const r = 6371000.0;
   const k = math.pi / 180;
+  final lon0 = lonLat[0][0];
+  final lat0 = lonLat[0][1];
   var area = 0.0;
   for (var i = 0; i < lonLat.length; i++) {
     final p1 = lonLat[i];
     final p2 = lonLat[(i + 1) % lonLat.length];
-    final x1 = r * p1[0] * k * cosLat;
-    final y1 = r * p1[1] * k;
-    final x2 = r * p2[0] * k * cosLat;
-    final y2 = r * p2[1] * k;
+    final x1 = r * (p1[0] - lon0) * k * cosLat;
+    final y1 = r * (p1[1] - lat0) * k;
+    final x2 = r * (p2[0] - lon0) * k * cosLat;
+    final y2 = r * (p2[1] - lat0) * k;
     area += x1 * y2 - x2 * y1;
   }
   return area.abs() / 2;

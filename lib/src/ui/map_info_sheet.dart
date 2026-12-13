@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../models.dart';
 import '../theme.dart';
@@ -59,8 +59,12 @@ class _MapInfoSheet extends StatelessWidget {
                 children: [
                   _row('Pages',
                       '${map.pages.length} georeferenced'),
-                  _row('Added',
-                      '${map.addedAt.day}/${map.addedAt.month}/${map.addedAt.year}'),
+                  _row(
+                    'Added',
+                    '${map.addedAt.day.toString().padLeft(2, '0')}/'
+                    '${map.addedAt.month.toString().padLeft(2, '0')}/'
+                    '${map.addedAt.year}',
+                  ),
                   const SizedBox(height: 12),
                   for (var i = 0; i < map.pages.length; i++) ...[
                     Text(
@@ -122,11 +126,16 @@ class _MapInfoSheet extends StatelessWidget {
         minLat = double.infinity,
         maxLat = -double.infinity;
     for (final c in page.cornerLonLat) {
+      if (c.length < 2 || !c[0].isFinite || !c[1].isFinite) continue;
       if (c[0] < minLon) minLon = c[0];
       if (c[0] > maxLon) maxLon = c[0];
       if (c[1] < minLat) minLat = c[1];
       if (c[1] > maxLat) maxLat = c[1];
     }
+    final boundsText = minLon.isFinite
+        ? '${minLon.toStringAsFixed(4)}, ${minLat.toStringAsFixed(4)}\n'
+          '${maxLon.toStringAsFixed(4)}, ${maxLat.toStringAsFixed(4)}'
+        : '—';
     return Column(
       children: [
         _row('Method', method),
@@ -135,11 +144,7 @@ class _MapInfoSheet extends StatelessWidget {
         _row('Page size',
             '${wIn.toStringAsFixed(1)} × ${hIn.toStringAsFixed(1)} in'),
         if (g.rotation != 0) _row('Rotation', '${g.rotation}°'),
-        _row(
-          'Bounds',
-          '${minLon.toStringAsFixed(4)}, ${minLat.toStringAsFixed(4)}\n'
-          '${maxLon.toStringAsFixed(4)}, ${maxLat.toStringAsFixed(4)}',
-        ),
+        _row('Bounds', boundsText),
       ],
     );
   }

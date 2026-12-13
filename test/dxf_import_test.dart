@@ -595,7 +595,7 @@ EOF
             total++;
           }
         }
-        expect(bytes, lessThanOrEqualTo(32 * 1024 + 24 * 500 + 150));
+        expect(bytes, lessThanOrEqualTo(32 * 1024 + 40 * 500 + 150));
       }
       expect(total, 40);
     });
@@ -637,8 +637,7 @@ EOF
 
     test('estimateFeatureBytes counts coordinate pairs, not numbers', () {
       final f = _lineFeature(100, '#FF0000');
-      // 100 pairs at ~24 bytes each + 150 overhead.
-      expect(estimateFeatureBytes(f), 24 * 100 + 150);
+      expect(estimateFeatureBytes(f), 40 * 100 + 150);
     });
 
     test('deterministic chunking', () {
@@ -651,6 +650,115 @@ EOF
       expect(a.length, b.length);
       for (var i = 0; i < a.length; i++) {
         expect(a[i].keys.toSet(), b[i].keys.toSet());
+      }
+    });
+
+    test('3-vertex HATCH triangle produces valid closed polygon', () {
+      final doc = DxfDocument(
+        layers: {'PIT': DxfLayer(name: 'PIT', colorIndex: 1, off: false)},
+        entities: [
+          DxfHatch(layer: 'PIT', loops: [
+            const [
+              DxfPoint(500000, 9760000),
+              DxfPoint(500100, 9760000),
+              DxfPoint(500050, 9760100),
+            ],
+            const [
+              DxfPoint(double.nan, 9760000),
+              DxfPoint(500100, 9760000),
+              DxfPoint(500050, 9760100),
+            ],
+          ]),
+        ],
+      );
+      final features = buildDxfFeatures(
+        doc,
+        DxfUtm(zone: 50, southernHemisphere: true),
+        [],
+      );
+      expect(features['PIT'], hasLength(1));
+      final coords = (features['PIT']!.single['geometry'] as Map)['coordinates']
+          as List;
+      final ring = coords.single as List;
+      expect(ring, hasLength(4));
+      expect(ring.first, ring.last);
+    });
+
+    test('case-insensitive layer lookup applies colors and skips off layers',
+        () {
+      final doc = DxfDocument(
+        layers: {
+          'Pit': DxfLayer(name: 'Pit', colorIndex: 1, off: false),
+          'Hidden': DxfLayer(name: 'Hidden', colorIndex: 3, off: true),
+        },
+        entities: [
+          DxfPointEntity(layer: 'PIT', position: const DxfPoint(500000, 9760000)),
+          DxfPointEntity(layer: 'HIDDEN', position: const DxfPoint(500100, 9760000)),
+        ],
+      );
+      final features = buildDxfFeatures(
+        doc,
+        DxfUtm(zone: 50, southernHemisphere: true),
+        [],
+      );
+      expect(features.keys, ['PIT']);
+      expect(features['PIT']!.single['properties']['color'], '#FF0000');
+    });
+
+    test('DxfText exports negated MapLibre rotation and zero-radius Circle is skipped',
+        () {
+      final doc = DxfDocument(
+        layers: {'0': DxfLayer(name: '0', colorIndex: 7, off: false)},
+        entities: [
+          DxfText(
+            layer: '0',
+            position: const DxfPoint(500000, 9760000),
+            text: 'Bench',
+            height: 2.0,
+            rotationDeg: 35.0,
+          ),
+          DxfCircle(
+            layer: '0',
+            center: const DxfPoint(500000, 9760000),
+            radius: 0,
+          ),
+        ],
+      );
+      final features = buildDxfFeatures(
+        doc,
+        DxfUtm(zone: 50, southernHemisphere: true),
+        [],
+      );
+      expect(features['0'], hasLength(1));
+      expect(features['0']!.single['properties']['rotation'], -35.0);
+    });
+
+    test('oversize polygon with holes never emits holes as standalone fills',
+        () {
+      final outer = [
+        for (var i = 0; i < 600; i++) [115.0 + i * 0.0001, -2.0],
+        [115.0, -2.0],
+      ];
+      final hole = [
+        [115.01, -2.005],
+        [115.02, -2.005],
+        [115.02, -2.001],
+        [115.01, -2.005],
+      ];
+      final poly = {
+        'type': 'Feature',
+        'geometry': {
+          'type': 'Polygon',
+          'coordinates': [outer, hole],
+        },
+        'properties': {'color': '#FF0000', 'kind': 'fill'},
+      };
+      final chunks = chunkDxfFeatures({'PIT': [poly]}, maxBytes: 10 * 1024);
+      final emitted = chunks.expand((c) => c['PIT'] ?? const []).toList();
+      expect(emitted.length, greaterThan(1));
+      for (final f in emitted) {
+        final rings = (f['geometry'] as Map)['coordinates'] as List;
+        expect(rings.single, isNot(equals(hole)));
       }
     });
   });

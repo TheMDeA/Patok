@@ -62,15 +62,34 @@ Iterable<String> _linesOf(String content) sync* {
 /// Malformed bytes become U+FFFD, matching the old
 /// `utf8.decode(bytes, allowMalformed: true)`.
 Iterable<String> dxfFileLines(File file) sync* {
+  const binaryPrefix = 'AutoCAD Binary DXF';
   final raf = file.openSync(mode: FileMode.read);
   try {
     final decoded = <String>[];
     final sink = const Utf8Decoder(allowMalformed: true)
         .startChunkedConversion(_CollectSink(decoded));
     final lines = _LineBuffer();
+    var firstChunk = true;
     while (true) {
       final chunk = raf.readSync(64 * 1024);
       if (chunk.isEmpty) break;
+      if (firstChunk) {
+        firstChunk = false;
+        if (chunk.length >= binaryPrefix.length) {
+          var isBinary = true;
+          for (var i = 0; i < binaryPrefix.length; i++) {
+            if (chunk[i] != binaryPrefix.codeUnitAt(i)) {
+              isBinary = false;
+              break;
+            }
+          }
+          if (isBinary) {
+            throw const FormatException(
+              'Binary DXF files are not supported — please export as ASCII DXF.',
+            );
+          }
+        }
+      }
       sink.add(chunk);
       for (final text in decoded) {
         yield* lines.add(text);
@@ -157,8 +176,26 @@ class _GroupCursor {
 class _Parser {
   const _Parser();
 
+  static const _maxExpandedEntities = 500000;
+
   DxfDocument parse(Iterable<String> lines) {
-    final groups = _GroupCursor(_tokenize(lines.iterator).iterator);
+    final rawIter = lines.iterator;
+    if (!rawIter.moveNext()) {
+      return DxfDocument(layers: const {}, entities: const []);
+    }
+    if (rawIter.current.startsWith('AutoCAD Binary DXF')) {
+      throw const FormatException(
+        'Binary DXF files are not supported — please export as ASCII DXF.',
+      );
+    }
+    Iterable<String> replayLines() sync* {
+      yield rawIter.current;
+      while (rawIter.moveNext()) {
+        yield rawIter.current;
+      }
+    }
+
+    final groups = _GroupCursor(_tokenize(replayLines().iterator).iterator);
     final layers = <String, DxfLayer>{};
     final blocks = <String, _BlockDef>{};
     final entities = <DxfEntity>[];
@@ -181,11 +218,15 @@ class _Parser {
       }
       // Any other group outside a section is skipped.
     }
-    // Expand INSERTs against the block table.
+    // Expand INSERTs against the block table (exact name, then case-insensitive).
+    final blocksCi = <String, _BlockDef>{
+      for (final b in blocks.entries) b.key.toLowerCase(): b.value,
+    };
     final expanded = <DxfEntity>[];
     for (final e in entities) {
       if (e is _DxfInsertRef) {
-        expanded.addAll(_expandInsert(e, blocks));
+        if (expanded.length >= _maxExpandedEntities) continue;
+        _expandInsert(e, blocks, blocksCi, expanded);
       } else {
         expanded.add(e);
       }
@@ -235,13 +276,13 @@ class _Parser {
         groups.next(); // consume the LAYER header
         final slice = _collectUntilCode0(groups);
         final name = _string(slice, 2, '0');
-        // A negative ACI color means the layer is turned off in CAD;
-        // keep the sign instead of discarding it with .abs().
+        // A negative ACI color means off in CAD; group 70 bit 1 means frozen.
         final rawColor = _int(slice, 62, 7);
+        final frozen = (_int(slice, 70, 0) & 1) != 0;
         layers[name] = DxfLayer(
           name: name,
           colorIndex: rawColor.abs(),
-          off: rawColor < 0,
+          off: rawColor < 0 || frozen,
         );
       } else {
         groups.next(); // TABLE, ENDTAB, stray groups: skip
@@ -290,12 +331,16 @@ class _Parser {
       groups.next(); // consume the code-0 header
       final slice = _collectUntilCode0(groups);
       final entity = _parseEntity(type, slice);
-      if (entity != null) out.add(entity);
-      // POLYLINE consumes its VERTEX children + SEQEND.
+      // POLYLINE must always consume its VERTEX children + SEQEND even if
+      // the POLYLINE header itself was skipped (e.g. Paper Space).
       if (type == 'POLYLINE') {
         final verts = _parsePolylineVertices(groups);
-        final pl = out.last as DxfPolyline;
-        pl.vertices.addAll(_expandBulges(verts, pl.closed));
+        if (entity is DxfPolyline) {
+          entity.vertices.addAll(_expandBulges(verts, entity.closed));
+          out.add(entity);
+        }
+      } else if (entity != null) {
+        out.add(entity);
       }
     }
   }
@@ -318,6 +363,9 @@ class _Parser {
         if (type == 'VERTEX') {
           groups.next(); // consume VERTEX
           final slice = _collectUntilCode0(groups);
+          final flags = _int(slice, 70, 0);
+          // Polyface mesh face records have bit 128 without vertex bit 64.
+          if ((flags & 128) != 0 && (flags & 64) == 0) continue;
           verts.add((
             DxfPoint(_double(slice, 10, 0), _double(slice, 20, 0)),
             _double(slice, 42, 0),
@@ -345,6 +393,9 @@ class _Parser {
   // ------------------------------------------------------------ entities
 
   DxfEntity? _parseEntity(String type, List<_Group> s) {
+    // Paper space entities (group 67 == 1) use sheet coordinates, not
+    // model-space coordinates.
+    if (_int(s, 67, 0) == 1) return null;
     switch (type) {
       case 'LINE':
         return DxfLine(
@@ -355,20 +406,24 @@ class _Parser {
       case 'LWPOLYLINE':
         final raw = <(DxfPoint, double)>[];
         for (var k = 0; k < s.length; k++) {
-          if (s[k].code == 10 && k + 1 < s.length && s[k + 1].code == 20) {
-            // Code 42 on this vertex is the bulge of the arc to the
-            // next vertex (tan of a quarter of the included angle).
+          if (s[k].code == 10) {
+            // Find the vertex's Y (20) and optional bulge (42) before the next
+            // vertex's X (10), tolerating any intermediate elevation/width tags.
+            double? y;
             var bulge = 0.0;
-            for (var j = k + 2; j < s.length && s[j].code != 10; j++) {
-              if (s[j].code == 42) bulge = _parseDouble(s[j].value, 0);
+            for (var j = k + 1; j < s.length && s[j].code != 10; j++) {
+              if (s[j].code == 20 && y == null) {
+                y = _parseDouble(s[j].value, 0);
+              } else if (s[j].code == 42) {
+                bulge = _parseDouble(s[j].value, 0);
+              }
             }
-            raw.add((
-              DxfPoint(
-                _parseDouble(s[k].value, 0),
-                _parseDouble(s[k + 1].value, 0),
-              ),
-              bulge,
-            ));
+            if (y != null) {
+              raw.add((
+                DxfPoint(_parseDouble(s[k].value, 0), y),
+                bulge,
+              ));
+            }
           }
         }
         final closed = (_int(s, 70, 0) & 1) != 0;
@@ -390,42 +445,66 @@ class _Parser {
           position: DxfPoint(_double(s, 10, 0), _double(s, 20, 0)),
         );
       case 'TEXT':
-        final text = _string(s, 1, '');
+        final text = _decodeSpecialChars(_string(s, 1, ''));
         if (text.isEmpty) return null;
+        final useAlignPt = (_int(s, 72, 0) != 0 || _int(s, 73, 0) != 0) &&
+            _hasCode(s, 11) &&
+            _hasCode(s, 21);
+        final pos = useAlignPt
+            ? DxfPoint(_double(s, 11, 0), _double(s, 21, 0))
+            : DxfPoint(_double(s, 10, 0), _double(s, 20, 0));
         return DxfText(
           layer: _layer(s),
-          position: DxfPoint(_double(s, 10, 0), _double(s, 20, 0)),
+          position: pos,
           text: text,
           height: _double(s, 40, 1),
           rotationDeg: _double(s, 50, 0),
         );
       case 'MTEXT':
-        // Text continues in code-3 groups after the first code-1 group.
-        final raw = _string(s, 1, '') +
-            s.where((g) => g.code == 3).map((g) => g.value).join();
-        final mtext = _cleanMText(raw);
+        // Join code-3 and code-1 text groups in appearance order.
+        final buf = StringBuffer();
+        for (final g in s) {
+          if (g.code == 3 || g.code == 1) buf.write(g.value);
+        }
+        final mtext = _cleanMText(buf.toString());
         if (mtext.isEmpty) return null;
+        var rot = _double(s, 50, 0);
+        if (!_hasCode(s, 50) && _hasCode(s, 11) && _hasCode(s, 21)) {
+          final dx = _double(s, 11, 0);
+          final dy = _double(s, 21, 0);
+          if (dx != 0 || dy != 0) rot = math.atan2(dy, dx) * 180 / math.pi;
+        }
         return DxfText(
           layer: _layer(s),
           position: DxfPoint(_double(s, 10, 0), _double(s, 20, 0)),
           text: mtext,
           height: _double(s, 40, 1),
-          rotationDeg: _double(s, 50, 0),
+          rotationDeg: rot,
         );
       case 'SPLINE':
         // Approximated by its control polygon: a true NURBS fit is out
         // of scope, but the control points trace the curve's shape.
         final pts = <DxfPoint>[];
         for (var k = 0; k < s.length; k++) {
-          if (s[k].code == 10 && k + 1 < s.length && s[k + 1].code == 20) {
-            pts.add(DxfPoint(
-              _parseDouble(s[k].value, 0),
-              _parseDouble(s[k + 1].value, 0),
-            ));
+          if (s[k].code == 10) {
+            double? y;
+            for (var j = k + 1; j < s.length && s[j].code != 10; j++) {
+              if (s[j].code == 20) {
+                y = _parseDouble(s[j].value, 0);
+                break;
+              }
+            }
+            if (y != null) {
+              pts.add(DxfPoint(_parseDouble(s[k].value, 0), y));
+            }
           }
         }
         if (pts.length < 2) return null;
-        return DxfPolyline(layer: _layer(s), vertices: pts, closed: false);
+        return DxfPolyline(
+          layer: _layer(s),
+          vertices: pts,
+          closed: (_int(s, 70, 0) & 1) != 0,
+        );
       case 'CIRCLE':
         return DxfCircle(
           layer: _layer(s),
@@ -470,20 +549,33 @@ class _Parser {
         final n = int.tryParse(g.value) ?? 0;
         k++;
         if (polylinePath) {
-          final loop = <DxfPoint>[];
+          final raw = <(DxfPoint, double)>[];
           var read = 0;
-          while (k + 1 < s.length && read < n) {
-            if (s[k].code == 10 && s[k + 1].code == 20) {
-              loop.add(DxfPoint(
-                _parseDouble(s[k].value, 0),
-                _parseDouble(s[k + 1].value, 0),
-              ));
-              read++;
-              k += 2;
+          while (k < s.length && read < n) {
+            if (s[k].code == 10) {
+              final x = _parseDouble(s[k].value, 0);
+              double? y;
+              var bulge = 0.0;
+              var j = k + 1;
+              while (j < s.length &&
+                  (s[j].code == 20 || s[j].code == 30 || s[j].code == 42)) {
+                if (s[j].code == 20 && y == null) {
+                  y = _parseDouble(s[j].value, 0);
+                } else if (s[j].code == 42) {
+                  bulge = _parseDouble(s[j].value, 0);
+                }
+                j++;
+              }
+              if (y != null) {
+                raw.add((DxfPoint(x, y), bulge));
+                read++;
+              }
+              k = j;
             } else {
               k++;
             }
           }
+          final loop = _expandBulges(raw, true);
           if (loop.length >= 3) loops.add(loop);
         } else {
           // Edge-based path: 72 selects the edge type.
@@ -543,9 +635,15 @@ class _Parser {
 
   (List<DxfPoint>, int)? _edgeArc(List<_Group> s, int start) {
     double cx = 0, cy = 0, r = 0, a0 = 0, a1 = 360;
+    var ccw = true;
     var k = start + 1;
     while (k < s.length &&
-        (s[k].code == 10 || s[k].code == 20 || s[k].code == 40 || s[k].code == 50 || s[k].code == 51)) {
+        (s[k].code == 10 ||
+            s[k].code == 20 ||
+            s[k].code == 40 ||
+            s[k].code == 50 ||
+            s[k].code == 51 ||
+            s[k].code == 73)) {
       switch (s[k].code) {
         case 10:
           cx = _parseDouble(s[k].value, 0);
@@ -557,50 +655,63 @@ class _Parser {
           a0 = _parseDouble(s[k].value, 0);
         case 51:
           a1 = _parseDouble(s[k].value, 360);
+        case 73:
+          ccw = (int.tryParse(s[k].value) ?? 1) != 0;
       }
       k++;
     }
     if (r <= 0) return null;
-    return (
-      DxfArc(
-              layer: '',
-              center: DxfPoint(cx, cy),
-              radius: r,
-              startDeg: a0,
-              endDeg: a1)
-          .toPolyline(),
-      k
-    );
+    final pts = ccw
+        ? DxfArc(
+                layer: '',
+                center: DxfPoint(cx, cy),
+                radius: r,
+                startDeg: a0,
+                endDeg: a1)
+            .toPolyline()
+        : DxfArc(
+                layer: '',
+                center: DxfPoint(cx, cy),
+                radius: r,
+                startDeg: a1,
+                endDeg: a0)
+            .toPolyline()
+            .reversed
+            .toList();
+    return (pts, k);
   }
 
-  List<DxfEntity> _expandInsert(
+  void _expandInsert(
     _DxfInsertRef ins,
-    Map<String, _BlockDef> blocks, [
+    Map<String, _BlockDef> blocks,
+    Map<String, _BlockDef> blocksCi,
+    List<DxfEntity> out, [
     Set<String>? expanding,
     _Affine? outer,
   ]) {
-    final def = blocks[ins.blockName];
-    if (def == null || def.entities.isEmpty) return const [];
+    if (out.length >= _maxExpandedEntities) return;
+    final def = blocks[ins.blockName] ?? blocksCi[ins.blockName.toLowerCase()];
+    if (def == null || def.entities.isEmpty) return;
     expanding ??= {};
+    final ciName = ins.blockName.toLowerCase();
     // A block that inserts itself (directly or through others) would
     // recurse forever — drop the cyclic branch.
-    if (expanding.contains(ins.blockName)) return const [];
+    if (expanding.contains(ciName)) return;
     // insert + R*S*(entity - base), composed with the outer transform
     // when this INSERT lives inside another block.
     final inner = _Affine.fromInsert(ins, def.base);
     final aff = outer == null ? inner : outer.compose(inner);
-    final next = {...expanding, ins.blockName};
-    final out = <DxfEntity>[];
+    final next = {...expanding, ciName};
     for (final e in def.entities) {
+      if (out.length >= _maxExpandedEntities) return;
       // BYLAYER: entities on layer "0" inherit the INSERT's layer.
       final entity = e.layer == '0' ? _reLayer(e, ins.layer) : e;
       if (entity is _DxfInsertRef) {
-        out.addAll(_expandInsert(entity, blocks, next, aff));
+        _expandInsert(entity, blocks, blocksCi, out, next, aff);
       } else {
         out.add(_applyAffine(entity, aff));
       }
     }
-    return out;
   }
 
   /// Applies a general affine transform to an entity. When the transform
@@ -776,18 +887,42 @@ class _Parser {
     ];
   }
 
-  /// Strips MTEXT formatting: paragraph breaks, backslash codes
-  /// (\F...; \H...; \S...; ...), braces, and %% special characters.
+  /// Strips MTEXT formatting: backslash escapes, paragraph breaks (\P,
+  /// never \p...; alignment tags), semicolon control codes (\F...; \H...;
+  /// \p...;), inline toggles (\L/\O/\K), braces, and %% special chars.
   String _cleanMText(String raw) {
-    var t = raw.replaceAll(r'\P', '\n').replaceAll(r'\p', '\n');
-    t = t.replaceAllMapped(RegExp(r'\\[A-Za-z][^;]*;'), (_) => '');
-    t = t.replaceAllMapped(RegExp(r'\\(.)'), (m) => m[1]!);
-    t = t.replaceAll(RegExp(r'[{}]'), '');
-    t = t
-        .replaceAll('%%d', '°')
-        .replaceAll('%%p', '±')
-        .replaceAll('%%c', 'ø');
-    return t.trim();
+    final t = raw.replaceAllMapped(
+      RegExp(r'\\(\\|P|[{}]|\~|[A-Za-z][^;\r\n]*;|[LlOoKk]|.)|[{}]'),
+      (m) {
+        final g = m[1];
+        if (g == null) return ''; // unescaped { or }
+        if (g == r'\') return r'\';
+        if (g == 'P') return '\n';
+        if (g == '{' || g == '}') return g;
+        if (g == '~') return ' ';
+        if (g.length > 1 && g.endsWith(';')) return '';
+        if (g.length == 1 && 'LlOoKk'.contains(g)) return '';
+        return g;
+      },
+    );
+    return _decodeSpecialChars(t).trim();
+  }
+
+  String _decodeSpecialChars(String t) => t.replaceAllMapped(
+        RegExp(r'%%([dDpPcC])'),
+        (m) => switch (m[1]!.toLowerCase()) {
+          'd' => '°',
+          'p' => '±',
+          'c' => 'ø',
+          _ => m[0]!,
+        },
+      );
+
+  bool _hasCode(List<_Group> s, int code) {
+    for (final g in s) {
+      if (g.code == code) return true;
+    }
+    return false;
   }
 
   String _layer(List<_Group> s) => _string(s, 8, '0');
@@ -885,6 +1020,7 @@ class _Affine {
     final sx = math.sqrt(a * a + c * c);
     final det = a * d - b * c;
     final sy = (det < 0 ? -1 : 1) * math.sqrt(b * b + d * d);
+    if (sx < 1e-12 || sy.abs() < 1e-12) return null;
     final rot = math.atan2(c, a) * 180 / math.pi;
     return DxfTransform(
       dx: tx,

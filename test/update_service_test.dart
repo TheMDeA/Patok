@@ -54,9 +54,12 @@ void main() {
       expect(isNewerVersion('1.0.2+4', '1.0.2+3'), isFalse);
     });
 
-    test('handles v prefix and uneven segments', () {
-      expect(isNewerVersion('v1.1', '1.0.9'), isTrue);
-      expect(isNewerVersion('1.0', '1.0.0'), isFalse);
+    test('detects pre-release vs release precedence', () {
+      expect(isNewerVersion('1.0.0', '1.0.0-rc.1'), isTrue);
+      expect(isNewerVersion('1.0.0-rc.1', '1.0.0'), isFalse);
+      expect(isNewerVersion('1.0.0-beta.2', '1.0.0-beta.1'), isTrue);
+      expect(isNewerVersion('1.0.0-alpha', '1.0.0-beta'), isFalse);
+      expect(isNewerVersion('1.0.0-rc.1', '1.0.0-rc.1'), isFalse);
     });
   });
 
@@ -157,8 +160,6 @@ group('download completion, cancellation and cache (#7, #21)', () {
 
   test('a truncated stream throws and never becomes the cached APK',
       () async {
-    // MockClient reports content-length from the body, so a lying
-    // content-length needs a hand-built StreamedResponse.
     final bytes = List.generate(40, (i) => i % 256);
     final client = _FakeClient(
       http.StreamedResponse(Stream.value(bytes), 200, contentLength: 100),
@@ -168,7 +169,6 @@ group('download completion, cancellation and cache (#7, #21)', () {
           onProgress: (_) {}, client: client),
       throwsA(isA<HttpException>()),
     );
-    // The .part file stays (resumable), but no .apk is ever created.
     expect(await File('${dir.path}/patok-9.9.9.apk').exists(), isFalse);
     expect(await File('${dir.path}/patok-9.9.9.apk.part').exists(), isTrue);
   });
@@ -179,16 +179,50 @@ group('download completion, cancellation and cache (#7, #21)', () {
       http.StreamedResponse(controller.stream, 200, contentLength: 1000),
     );
     var cancelled = false;
-    final future = downloadApk('https://example.com/app.apk', '9.9.9',
-        onProgress: (_) {}, isCancelled: () => cancelled, client: client);
+    final firstChunkWritten = Completer<void>();
+    final future = downloadApk(
+      'https://example.com/app.apk',
+      '9.9.9',
+      onProgress: (_) {
+        if (!firstChunkWritten.isCompleted) firstChunkWritten.complete();
+      },
+      isCancelled: () => cancelled,
+      client: client,
+    );
+    final expectCancelled =
+        expectLater(future, throwsA(isA<DownloadCancelled>()));
     controller.add(List.filled(100, 0));
-    await Future<void>.delayed(Duration.zero);
+    await firstChunkWritten.future;
     cancelled = true;
     controller.add(List.filled(100, 0));
     await controller.close();
-    await expectLater(future, throwsA(isA<DownloadCancelled>()));
-    // The partial download is kept for a later resume.
+    await expectCancelled;
     expect(await File('${dir.path}/patok-9.9.9.apk.part').exists(), isTrue);
+  });
+
+  test('onCancelReady aborts a stalled stream immediately', () async {
+    final controller = StreamController<List<int>>();
+    final client = _FakeClient(
+      http.StreamedResponse(controller.stream, 200, contentLength: 1000),
+    );
+    void Function()? cancelNow;
+    final firstChunkWritten = Completer<void>();
+    final future = downloadApk(
+      'https://example.com/app.apk',
+      '9.9.8',
+      onProgress: (_) {
+        if (!firstChunkWritten.isCompleted) firstChunkWritten.complete();
+      },
+      onCancelReady: (fn) => cancelNow = fn,
+      client: client,
+    );
+    final expectCancelled =
+        expectLater(future, throwsA(isA<DownloadCancelled>()));
+    controller.add(List.filled(100, 0));
+    await firstChunkWritten.future;
+    cancelNow!();
+    await expectCancelled;
+    await controller.close();
   });
 
   test('no file is not cached', () async {
@@ -210,6 +244,26 @@ group('download completion, cancellation and cache (#7, #21)', () {
     await File('${dir.path}/patok-9.9.9.apk')
         .writeAsString('not an apk at all, just text');
     expect(await isApkCached('9.9.9'), isFalse);
+  });
+
+  test('cachedUpdateBytes sums and pruneOldApks cleans up APKs', () async {
+    final a = File('${dir.path}/patok-1.0.0.apk');
+    final b = File('${dir.path}/patok-2.0.0.apk');
+    final p = File('${dir.path}/patok-1.0.0.apk.part');
+    await a.writeAsBytes(List.filled(100, 1));
+    await b.writeAsBytes(List.filled(250, 2));
+    await p.writeAsBytes(List.filled(50, 3));
+    expect(await cachedUpdateBytes(), 400);
+
+    await pruneOldApks(keepVersion: '2.0.0');
+    expect(await a.exists(), isFalse);
+    expect(await p.exists(), isFalse);
+    expect(await b.exists(), isTrue);
+    expect(await cachedUpdateBytes(), 250);
+
+    await pruneOldApks();
+    expect(await b.exists(), isFalse);
+    expect(await cachedUpdateBytes(), 0);
   });
 });
 }

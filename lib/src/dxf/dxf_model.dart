@@ -140,6 +140,7 @@ class DxfCircle implements DxfEntity {
   /// Segmentized ring (closed). Defaults to an adaptive count (~10° per
   /// segment); pass [segments] to override.
   List<DxfPoint> toRing({int? segments}) {
+    if (!radius.isFinite || radius <= 0) return const [];
     final n = segments ?? dxfSegmentsForSweep(360);
     return [
       for (var i = 0; i < n; i++)
@@ -188,6 +189,7 @@ class DxfArc implements DxfEntity {
   /// Segmentized polyline from [startDeg] to [endDeg] (counter-clockwise).
   /// Defaults to an adaptive count (~10° per segment).
   List<DxfPoint> toPolyline({int? segments}) {
+    if (!radius.isFinite || radius <= 0) return const [];
     var sweep = (endDeg - startDeg) % 360;
     if (sweep <= 0) sweep += 360;
     final n = segments ?? dxfSegmentsForSweep(sweep);
@@ -205,13 +207,14 @@ class DxfArc implements DxfEntity {
 
   @override
   DxfEntity transformed(DxfTransform t) {
-    if (t.scaleX == t.scaleY) {
+    if (t.scaleX == t.scaleY && t.scaleX != 0) {
+      final flip = t.scaleX < 0 ? 180.0 : 0.0;
       return DxfArc(
         layer: layer,
         center: t.apply(center),
         radius: radius * t.scaleX.abs(),
-        startDeg: startDeg + t.rotationDeg,
-        endDeg: endDeg + t.rotationDeg,
+        startDeg: startDeg + t.rotationDeg + flip,
+        endDeg: endDeg + t.rotationDeg + flip,
       );
     }
     // Non-uniform scale turns an arc into an elliptical arc — segmentize
@@ -267,7 +270,9 @@ class DxfDocument {
   final List<DxfEntity> entities;
 
   /// (minX, minY, maxX, maxY) over all entity geometry, or null when empty.
-  List<double>? get bounds {
+  late final List<double>? bounds = _computeBounds();
+
+  List<double>? _computeBounds() {
     var minX = double.infinity;
     var minY = double.infinity;
     var maxX = double.negativeInfinity;
@@ -324,11 +329,15 @@ class DxfDocument {
   }
 }
 
-// Set by dxf_parser.dart's palette loader; defaults cover ACI 1-9.
-int Function(int) aciToArgb = _fallbackAciToArgb;
+// Standard 256-color AutoCAD Color Index (ACI 0..255) lookup; can still be
+// overridden if a custom palette loader is installed.
+int Function(int) aciToArgb = defaultAciToArgb;
 
-int _fallbackAciToArgb(int index) {
-  const base = {
+final List<int> _aciTable = _buildAciTable();
+
+List<int> _buildAciTable() {
+  const base = <int, int>{
+    0: 0xFFFFFFFF, // ByBlock -> white on dark background
     1: 0xFFFF0000, // red
     2: 0xFFFFFF00, // yellow
     3: 0xFF00FF00, // green
@@ -338,6 +347,62 @@ int _fallbackAciToArgb(int index) {
     7: 0xFFFFFFFF, // white
     8: 0xFF808080, // dark gray
     9: 0xFFC0C0C0, // light gray
+    250: 0xFF333333,
+    251: 0xFF5B5B5B,
+    252: 0xFF848484,
+    253: 0xFFADADAD,
+    254: 0xFFD6D6D6,
+    255: 0xFFFFFFFF,
   };
-  return base[index] ?? 0xFFFFFFFF;
+  const levels = [255, 165, 127, 76, 38];
+  final table = List<int>.filled(256, 0xFFFFFFFF);
+  for (final e in base.entries) {
+    table[e.key] = e.value;
+  }
+  for (var index = 10; index <= 249; index++) {
+    final offset = index - 10;
+    final hue = offset ~/ 10; // 0..23
+    final shade = offset % 10; // 0..9
+    final hi = levels[shade ~/ 2];
+    final lo = shade.isOdd ? (hi ~/ 2) : 0;
+    final span = hi - lo;
+    final sector = hue ~/ 4;
+    final step = hue % 4;
+    final rising = lo + (span * step) ~/ 4;
+    final falling = hi - (span * step) ~/ 4;
+    late final int r, g, b;
+    switch (sector) {
+      case 0:
+        r = hi;
+        g = rising;
+        b = lo;
+      case 1:
+        r = falling;
+        g = hi;
+        b = lo;
+      case 2:
+        r = lo;
+        g = hi;
+        b = rising;
+      case 3:
+        r = lo;
+        g = falling;
+        b = hi;
+      case 4:
+        r = rising;
+        g = lo;
+        b = hi;
+      default:
+        r = hi;
+        g = lo;
+        b = falling;
+    }
+    table[index] = 0xFF000000 | (r << 16) | (g << 8) | b;
+  }
+  return List<int>.unmodifiable(table);
+}
+
+int defaultAciToArgb(int index) {
+  if (index < 0 || index >= _aciTable.length) return 0xFFFFFFFF;
+  return _aciTable[index];
 }

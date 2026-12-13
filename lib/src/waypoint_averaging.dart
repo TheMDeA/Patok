@@ -24,6 +24,9 @@ class AverageResult {
 
 /// Pure averaging math: mean position + RMS spread. Testable without GPS.
 AverageResult computeAverage(List<Position> fixes) {
+  if (fixes.isEmpty) {
+    throw ArgumentError('fixes must not be empty');
+  }
   var lonSum = 0.0;
   var latSum = 0.0;
   for (final p in fixes) {
@@ -54,91 +57,109 @@ class WaypointAverager {
 
   final ValueNotifier<int> fixCount = ValueNotifier(0);
   final ValueNotifier<AverageResult?> average = ValueNotifier(null);
+  final ValueNotifier<String?> error = ValueNotifier(null);
 
   StreamSubscription<Position>? _sub;
   final List<Position> _fixes = [];
+  bool _starting = false;
+  bool _disposed = false;
 
-  // Incremental accumulators: the old code recomputed the mean and RMS
-  // spread from scratch over all fixes on every fix — O(n^2)
-  // distanceBetween calls over a session. The mean is a running sum
-  // (O(1) per fix). The RMS spread uses the parallel-axis identity
-  // with the first fix as origin: sum of squared distances to the mean
-  // = sum of squared distances to the origin - n * (distance from the
-  // mean to the origin)^2. Exact in the local tangent plane; for a
-  // stationary cloud (tens of meters) the geodesic error is ~1e-11
-  // relative, far below GPS noise. stop() still returns the exact
-  // computeAverage() of the stored fixes.
+  // Online Welford variance in local tangent-plane meters around the first
+  // fix: immune to catastrophic cancellation if the first fix is a cold-start
+  // outlier, and O(1) per fix.
   double _lonSum = 0;
   double _latSum = 0;
-  double _sqSumOrigin = 0;
   double? _originLon;
   double? _originLat;
+  double _mPerDegLat = 111132.954;
+  double _mPerDegLon = 111319.49;
+  double _meanX = 0;
+  double _meanY = 0;
+  double _m2X = 0;
+  double _m2Y = 0;
 
   bool get isRunning => _sub != null;
 
   Future<void> start() async {
-    if (isRunning) return;
-    if (!await _locationService.ensurePermission()) {
-      throw StateError('Location permission denied');
+    if (isRunning || _starting || _disposed) return;
+    _starting = true;
+    try {
+      if (!await _locationService.ensurePermission()) {
+        throw StateError('Location permission denied');
+      }
+      if (_disposed) return;
+      _fixes.clear();
+      _resetAccumulators();
+      fixCount.value = 0;
+      average.value = null;
+      error.value = null;
+      _sub = _locationService.rawPositionStream().listen(
+        (p) {
+          _fixes.add(p);
+          final n = _fixes.length;
+          _lonSum += p.longitude;
+          _latSum += p.latitude;
+          if (_originLon == null) {
+            _originLon = p.longitude;
+            _originLat = p.latitude;
+            final latStep = _originLat! > 89 ? -0.0001 : 0.0001;
+            _mPerDegLat = Geolocator.distanceBetween(
+                  _originLat!,
+                  _originLon!,
+                  _originLat! + latStep,
+                  _originLon!,
+                ) /
+                0.0001;
+            _mPerDegLon = Geolocator.distanceBetween(
+                  _originLat!,
+                  _originLon!,
+                  _originLat!,
+                  _originLon! + 0.0001,
+                ) /
+                0.0001;
+          }
+          final dx = (p.longitude - _originLon!) * _mPerDegLon;
+          final dy = (p.latitude - _originLat!) * _mPerDegLat;
+          final dMeanX = dx - _meanX;
+          _meanX += dMeanX / n;
+          _m2X += dMeanX * (dx - _meanX);
+          final dMeanY = dy - _meanY;
+          _meanY += dMeanY / n;
+          _m2Y += dMeanY * (dy - _meanY);
+
+          fixCount.value = n;
+          average.value = AverageResult(
+            longitude: _lonSum / n,
+            latitude: _latSum / n,
+            fixCount: n,
+            precisionMeters: math.sqrt(math.max(0.0, (_m2X + _m2Y) / n)),
+          );
+        },
+        onError: (Object e) {
+          // The platform stream died (e.g. permission revoked): stop
+          // collecting, surface the issue, and keep collected fixes so stop()
+          // can still average what was collected.
+          _sub?.cancel();
+          _sub = null;
+          if (!_disposed) {
+            error.value = 'GPS stream interrupted — you can still save collected fixes.';
+          }
+        },
+      );
+    } finally {
+      _starting = false;
     }
-    _fixes.clear();
-    _lonSum = 0;
-    _latSum = 0;
-    _sqSumOrigin = 0;
-    _originLon = null;
-    _originLat = null;
-    fixCount.value = 0;
-    average.value = null;
-    _sub = _locationService.rawPositionStream().listen(
-      (p) {
-        _fixes.add(p);
-        final n = _fixes.length;
-        _lonSum += p.longitude;
-        _latSum += p.latitude;
-        _originLon ??= p.longitude;
-        _originLat ??= p.latitude;
-        final dOrigin = Geolocator.distanceBetween(
-          _originLat!,
-          _originLon!,
-          p.latitude,
-          p.longitude,
-        );
-        _sqSumOrigin += dOrigin * dOrigin;
-        fixCount.value = n;
-        average.value = _currentAverage();
-      },
-      onError: (_) {
-        // The platform stream died (e.g. permission revoked): stop
-        // collecting, but keep the fixes so stop() can still average
-        // what was collected.
-        _sub?.cancel();
-        _sub = null;
-      },
-    );
   }
 
-  AverageResult _currentAverage() {
-    final n = _fixes.length;
-    final lon = _lonSum / n;
-    final lat = _latSum / n;
-    final dMeanOrigin = Geolocator.distanceBetween(
-      _originLat!,
-      _originLon!,
-      lat,
-      lon,
-    );
-    // Clamp: float residue can make this a hair negative when all
-    // fixes are identical.
-    final meanSq = math.max(
-      0.0,
-      (_sqSumOrigin - n * dMeanOrigin * dMeanOrigin) / n,
-    );
-    return AverageResult(
-      longitude: lon,
-      latitude: lat,
-      fixCount: n,
-      precisionMeters: math.sqrt(meanSq),
-    );
+  void _resetAccumulators() {
+    _lonSum = 0;
+    _latSum = 0;
+    _originLon = null;
+    _originLat = null;
+    _meanX = 0;
+    _meanY = 0;
+    _m2X = 0;
+    _m2Y = 0;
   }
 
   /// Stops and returns the averaged result, or null when too few fixes.
@@ -153,18 +174,20 @@ class WaypointAverager {
     _sub?.cancel();
     _sub = null;
     _fixes.clear();
-    _lonSum = 0;
-    _latSum = 0;
-    _sqSumOrigin = 0;
-    _originLon = null;
-    _originLat = null;
-    fixCount.value = 0;
-    average.value = null;
+    _resetAccumulators();
+    if (!_disposed) {
+      fixCount.value = 0;
+      average.value = null;
+      error.value = null;
+    }
   }
 
   void dispose() {
+    _disposed = true;
     _sub?.cancel();
+    _sub = null;
     fixCount.dispose();
     average.dispose();
+    error.dispose();
   }
 }

@@ -9,9 +9,12 @@ import 'package:flutter/services.dart';
 class ShareIntentService {
   static const _channel = EventChannel('patok/share');
 
-  /// Absolute paths of shared PDFs, in arrival order.
-  Stream<String> get sharedPdfStream => _channel
+  /// Absolute paths of shared PDFs/DXFs, in arrival order.
+  Stream<String> get sharedFileStream => _channel
       .receiveBroadcastStream()
       .where((e) => e is String)
       .cast<String>();
+
+  /// Backwards-compatible alias for [sharedFileStream].
+  Stream<String> get sharedPdfStream => sharedFileStream;
 }

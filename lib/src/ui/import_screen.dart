@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import 'app_scope.dart';
 import '../models.dart';
@@ -22,41 +22,42 @@ class _ImportScreenState extends State<ImportScreen> {
   String _progress = '';
   GeoMap? _result;
   String? _error;
+  bool _useSharedPath = false;
 
   @override
   void initState() {
     super.initState();
+    _useSharedPath = widget.sharedPath != null;
     // Start the picker right away.
     Future.microtask(_start);
   }
 
   Future<void> _start() async {
+    if (!mounted) return;
     setState(() {
       _error = null;
       _result = null;
-      _progress = widget.sharedPath == null
-          ? 'Opening file picker…'
-          : 'Reading shared file…';
+      _progress = _useSharedPath
+          ? 'Reading shared file…'
+          : 'Opening file picker…';
     });
     try {
       final svc = AppScope.of(context).importService;
-      final GeoMap? map = widget.sharedPath == null
-          ? await svc.importWithPicker((msg) {
+      final GeoMap? map = _useSharedPath && widget.sharedPath != null
+          ? await svc.importFile(widget.sharedPath!, (msg) {
               if (mounted) setState(() => _progress = msg);
             })
-          : await svc.importFile(widget.sharedPath!, (msg) {
+          : await svc.importWithPicker((msg) {
               if (mounted) setState(() => _progress = msg);
             });
+      if (!mounted) return;
       if (map == null) {
-        // User cancelled the picker.
-        if (mounted) Navigator.pop(context);
+        Navigator.pop(context); // User cancelled the picker.
         return;
       }
-      if (mounted) {
-        setState(() {
-          _result = map;
-        });
-      }
+      setState(() {
+        _result = map;
+      });
     } catch (e) {
       if (mounted) {
         setState(() {
@@ -66,6 +67,11 @@ class _ImportScreenState extends State<ImportScreen> {
     }
   }
 
+  void _retry() {
+    setState(() => _useSharedPath = false);
+    _start();
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -73,7 +79,7 @@ class _ImportScreenState extends State<ImportScreen> {
       body: Padding(
         padding: const EdgeInsets.all(16),
         child: _error != null
-            ? _ErrorView(message: _error!, onRetry: _start)
+            ? _ErrorView(message: _error!, onRetry: _retry)
             : _result != null
                 ? _ResultView(map: _result!)
                 : _ProgressView(message: _progress),

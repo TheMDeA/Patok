@@ -806,4 +806,207 @@ void main() {
       );
     });
   });
+
+  group('PdfParser security and hybrid xref', () {
+    test('protects against /Prev cycles without infinite loop', () {
+      final buf = <int>[];
+      void write(String s) => buf.addAll(ascii.encode(s));
+      write('%PDF-1.7\n');
+      final offsets = <int>[];
+      final objs = [
+        '<< /Type /Catalog /Pages 2 0 R >>',
+        '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+        '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>',
+      ];
+      for (var i = 0; i < objs.length; i++) {
+        offsets.add(buf.length);
+        write('${i + 1} 0 obj\n${objs[i]}\nendobj\n');
+      }
+      final xrefPos = buf.length;
+      write('xref\n0 ${objs.length + 1}\n');
+      write('0000000000 65535 f \n');
+      for (final o in offsets) {
+        write('${o.toString().padLeft(10, '0')} 00000 n \n');
+      }
+      write('trailer\n<< /Size 4 /Root 1 0 R /Prev $xrefPos >>\n');
+      write('startxref\n$xrefPos\n%%EOF\n');
+
+      final parser = PdfParser.parse(Uint8List.fromList(buf));
+      expect(parser.pages, hasLength(1));
+    });
+
+    test('rejects /Encrypt PDFs with PdfParseException', () {
+      final buf = <int>[];
+      void write(String s) => buf.addAll(ascii.encode(s));
+      write('%PDF-1.7\n');
+      final offsets = <int>[];
+      final objs = [
+        '<< /Type /Catalog /Pages 2 0 R >>',
+        '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+        '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>',
+      ];
+      for (var i = 0; i < objs.length; i++) {
+        offsets.add(buf.length);
+        write('${i + 1} 0 obj\n${objs[i]}\nendobj\n');
+      }
+      final xrefPos = buf.length;
+      write('xref\n0 4\n0000000000 65535 f \n');
+      for (final o in offsets) {
+        write('${o.toString().padLeft(10, '0')} 00000 n \n');
+      }
+      write(
+        'trailer\n<< /Size 4 /Root 1 0 R /Encrypt << /Filter /Standard >> >>\n',
+      );
+      write('startxref\n$xrefPos\n%%EOF\n');
+
+      expect(
+        () => PdfParser.parse(Uint8List.fromList(buf)),
+        throwsA(isA<PdfParseException>()),
+      );
+    });
+
+    test('parses hybrid /XRefStm alongside classic xref table', () {
+      final buf = <int>[];
+      void write(String s) => buf.addAll(ascii.encode(s));
+      write('%PDF-1.7\n');
+      final off1 = buf.length;
+      write('1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n');
+      final off2 = buf.length;
+      write('2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n');
+      final off3 = buf.length;
+      write(
+        '3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 500 700] >>\n'
+        'endobj\n',
+      );
+
+      // XRefStm entry for object 3: type 1, 2-byte offset, 2-byte gen 0.
+      final entryBytes = <int>[
+        1,
+        (off3 >> 8) & 0xFF,
+        off3 & 0xFF,
+        0,
+        0,
+      ];
+      final xrefData = ZLibCodec().encode(Uint8List.fromList(entryBytes));
+      final stmOffset = buf.length;
+      write(
+        '4 0 obj\n<< /Type /XRef /Size 5 /W [1 2 2] /Index [3 1] '
+        '/Length ${xrefData.length} /Filter /FlateDecode >>\nstream\n',
+      );
+      buf.addAll(xrefData);
+      write('\nendstream\nendobj\n');
+
+      final xrefPos = buf.length;
+      write('xref\n0 3\n0000000000 65535 f \n');
+      write('${off1.toString().padLeft(10, '0')} 00000 n \n');
+      write('${off2.toString().padLeft(10, '0')} 00000 n \n');
+      write('trailer\n<< /Size 5 /Root 1 0 R /XRefStm $stmOffset >>\n');
+      write('startxref\n$xrefPos\n%%EOF\n');
+
+      final parser = PdfParser.parse(Uint8List.fromList(buf));
+      final pages = parser.pages;
+      expect(pages, hasLength(1));
+      final mb = parser.deref(pages.single['MediaBox']) as PdfArray;
+      expect(mb.numbers, [0, 0, 500, 700]);
+    });
+  });
+
+  group('GeorefExtractor edge cases and formatUtm', () {
+    test('inherits /MediaBox and /Rotate from parent /Pages node', () {
+      final pdf = buildPdf([
+        '<< /Type /Catalog /Pages 2 0 R >>',
+        '<< /Type /Pages /Kids [3 0 R] /Count 1 '
+            '/MediaBox [0 0 600 400] /Rotate 90 >>',
+        '<< /Type /Page /Parent 2 0 R /VP [4 0 R] >>',
+        '<< /Type /Viewport /BBox [0 0 600 400] /Measure 5 0 R >>',
+        '<< /Subtype /GEO '
+            '/GPTS [-6.2 106.8 -6.2 106.9 -6.3 106.9] '
+            '/LPTS [0 0 600 0 600 400] '
+            '/GCS << /WKT (GEOGCS["WGS 84"]) >> >>',
+      ]);
+      final g = GeorefExtractor(PdfParser.parse(pdf)).extractAll().single;
+      expect(g.pageWidthPt, 600);
+      expect(g.pageHeightPt, 400);
+      expect(g.rotation, 90);
+    });
+
+    test('/CropBox shifts page origin and dimensions', () {
+      final pdf = buildPdf([
+        '<< /Type /Catalog /Pages 2 0 R >>',
+        '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+        '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 400] '
+            '/CropBox [100 50 500 350] /LGIDict [4 0 R] >>',
+        '<< /CTM [1 0 0 1 1000 2000] '
+            '/Projection << /ProjectionType /GE >> >>',
+      ]);
+      final g = GeorefExtractor(PdfParser.parse(pdf)).extractAll().single;
+      expect(g.pageWidthPt, 400);
+      expect(g.pageHeightPt, 300);
+      expect(g.c, 1100);
+      expect(g.f, 2050);
+    });
+
+    test('preserves non-diagonal TerraGo /CTM rotation coefficients', () {
+      final pdf = buildPdf([
+        '<< /Type /Catalog /Pages 2 0 R >>',
+        '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+        '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] '
+            '/LGIDict [4 0 R] >>',
+        '<< /CTM [0 2 -2 0 100 200] '
+            '/Projection << /ProjectionType /GE >> >>',
+      ]);
+      final g = GeorefExtractor(PdfParser.parse(pdf)).extractAll().single;
+      expect(g.a, 0);
+      expect(g.b, -2);
+      expect(g.c, 100);
+      expect(g.d, 2);
+      expect(g.e, 0);
+      expect(g.f, 200);
+    });
+
+    test('parses nested /Registration quadruple arrays', () {
+      final pdf = buildPdf([
+        '<< /Type /Catalog /Pages 2 0 R >>',
+        '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+        '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] '
+            '/LGIDict [4 0 R] >>',
+        '<< /Registration [[0 0 100 200] [100 0 200 200] [0 100 100 300]] '
+            '/Projection << /ProjectionType /GE >> >>',
+      ]);
+      final g = GeorefExtractor(PdfParser.parse(pdf)).extractAll().single;
+      expect(g.srcIsLonLat, isTrue);
+      expect(g.a, closeTo(1, 1e-9));
+      expect(g.c, closeTo(100, 1e-9));
+      expect(g.e, closeTo(1, 1e-9));
+      expect(g.f, closeTo(200, 1e-9));
+    });
+
+    test('synthesizes PROJ string for TerraGo /ProjectionType /UT', () {
+      final pdf = buildPdf([
+        '<< /Type /Catalog /Pages 2 0 R >>',
+        '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+        '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] '
+            '/LGIDict [4 0 R] >>',
+        '<< /CTM [1 0 0 1 500000 9200000] '
+            '/Projection << /ProjectionType /UT /Zone 50 /Hemisphere /S >> >>',
+      ]);
+      final g = GeorefExtractor(PdfParser.parse(pdf)).extractAll().single;
+      expect(g.srcIsLonLat, isFalse);
+      expect(g.srcWkt, contains('+proj=utm'));
+      expect(g.srcWkt, contains('+zone=50'));
+      expect(g.srcWkt, contains('+south'));
+      final pt = toLonLat(g.c, g.f, g.srcWkt);
+      expect(pt.x, closeTo(117.0, 0.05));
+      expect(pt.y, closeTo(-7.237, 0.05));
+    });
+
+    test('formatUtm formats valid points, clamps zone 60, and falls back safely',
+        () {
+      expect(formatUtm(117.0, -7.23), startsWith('50S '));
+      expect(formatUtm(180.0, 0.0), startsWith('60N '));
+      expect(formatUtm(106.8, 85.0), '85.00000, 106.80000');
+      expect(formatUtm(106.8, -85.0), '-85.00000, 106.80000');
+      expect(formatUtm(double.nan, -7.0), '-7.00000, NaN');
+    });
+  });
 }

@@ -97,14 +97,34 @@ class _SaveQueue {
 
 /// Persistent library of imported maps (JSON index + copied PDFs)
 /// and imported DXF drawings (JSON index + transformed geometry cache).
-class MapLibrary {
+class MapLibrary extends ChangeNotifier {
   MapLibrary._(this._dir, this.maps, this.dxfImports);
   final Directory _dir;
   final List<GeoMap> maps;
   final List<DxfImport> dxfImports;
 
+  static Future<void> _cleanStaleUndoFiles(Directory dir) async {
+    for (final sub in [
+      dir,
+      Directory('${dir.path}/maps'),
+      Directory('${dir.path}/dxf'),
+    ]) {
+      try {
+        if (!await sub.exists()) continue;
+        await for (final entity in sub.list()) {
+          if (entity is File && entity.path.endsWith('.undo')) {
+            try {
+              await entity.delete();
+            } catch (_) {}
+          }
+        }
+      } catch (_) {}
+    }
+  }
+
   static Future<MapLibrary> load() async {
     final dir = await _appDir();
+    await _cleanStaleUndoFiles(dir);
     final file = File('${dir.path}/library.json');
     if (!await file.exists()) return MapLibrary._(dir, [], []);
     try {
@@ -153,7 +173,10 @@ class MapLibrary {
 
   final _saveQueue = _SaveQueue();
 
-  Future<void> save() => _saveQueue.run(_writeSave);
+  Future<void> save() async {
+    await _saveQueue.run(_writeSave);
+    notifyListeners();
+  }
 
   Future<void> _writeSave() async {
     final file = File('${_dir.path}/library.json');
@@ -186,7 +209,7 @@ class MapLibrary {
     try {
       await save();
     } catch (_) {
-      maps.insert(index, removed);
+      maps.insert(index.clamp(0, maps.length), removed);
       rethrow;
     }
     final pdf = File(pdfPath(map));
@@ -210,7 +233,7 @@ class MapLibrary {
     try {
       await save();
     } catch (_) {
-      dxfImports.insert(index, removed);
+      dxfImports.insert(index.clamp(0, dxfImports.length), removed);
       rethrow;
     }
     for (final p in [dxfPath(d), dxfCachePath(d)]) {
@@ -244,42 +267,116 @@ class RenderService {
   // Open documents, cached by path: re-parsing the xref on every render
   // was the dominant cost of the detail overlay. Insertion-ordered for
   // LRU eviction; a doc is only evicted (disposed) when no render is
-  // using it, so parallel renders of different PDFs are safe.
+  // using it, and concurrent opens for the same path share one Future so
+  // native PdfDocument handles cannot leak or get disposed under a sibling.
   final Map<String, PdfDocument> _docCache = {};
+  final Map<String, Future<PdfDocument>> _openingDocs = {};
   final Map<String, int> _docRefs = {};
+  final Set<String> _pendingEvict = {};
   static const _maxCachedDocs = 3;
 
   Future<PdfDocument> _openDoc(String pdfPath) async {
     final hit = _docCache[pdfPath];
     if (hit != null) {
       _docRefs[pdfPath] = (_docRefs[pdfPath] ?? 0) + 1;
+      _pendingEvict.remove(pdfPath);
       // Refresh MRU position (Dart maps are insertion-ordered).
       _docCache.remove(pdfPath);
       _docCache[pdfPath] = hit;
       return hit;
     }
-    final doc = await PdfDocument.openFile(pdfPath);
+    final opening = _openingDocs[pdfPath];
+    if (opening != null) {
+      final doc = await opening;
+      _docRefs[pdfPath] = (_docRefs[pdfPath] ?? 0) + 1;
+      _pendingEvict.remove(pdfPath);
+      return doc;
+    }
+    final future = PdfDocument.openFile(pdfPath);
+    _openingDocs[pdfPath] = future;
+    final PdfDocument doc;
+    try {
+      doc = await future;
+    } finally {
+      if (identical(_openingDocs[pdfPath], future)) {
+        _openingDocs.remove(pdfPath);
+      }
+    }
     _docCache[pdfPath] = doc;
-    _docRefs[pdfPath] = 1;
+    _docRefs[pdfPath] = (_docRefs[pdfPath] ?? 0) + 1;
+    _pendingEvict.remove(pdfPath);
     while (_docCache.length > _maxCachedDocs) {
       final victim = _docCache.keys.firstWhere(
-        (k) => (_docRefs[k] ?? 0) == 0,
+        (k) => k != pdfPath && (_docRefs[k] ?? 0) == 0,
         orElse: () => '',
       );
       if (victim.isEmpty) break; // all in use; keep them for now
       await _docCache.remove(victim)?.dispose();
       _docRefs.remove(victim);
+      _pendingEvict.remove(victim);
     }
     return doc;
   }
 
-  void _releaseDoc(String pdfPath) {
+  Future<void> _releaseDoc(String pdfPath) async {
     final n = (_docRefs[pdfPath] ?? 0) - 1;
     if (n <= 0) {
       _docRefs.remove(pdfPath);
+      if (_pendingEvict.remove(pdfPath)) {
+        await _docCache.remove(pdfPath)?.dispose();
+      }
     } else {
       _docRefs[pdfPath] = n;
     }
+  }
+
+  /// Evicts [pdfPath] from the document cache (disposing once active
+  /// renders finish). Call when deleting a map so native handles close.
+  Future<void> evict(String pdfPath) async {
+    if ((_docRefs[pdfPath] ?? 0) > 0) {
+      _pendingEvict.add(pdfPath);
+      return;
+    }
+    _pendingEvict.remove(pdfPath);
+    await _docCache.remove(pdfPath)?.dispose();
+  }
+
+  /// Disposes all idle cached documents.
+  Future<void> dispose() async {
+    for (final k in _docCache.keys.toList()) {
+      if ((_docRefs[k] ?? 0) == 0) {
+        _pendingEvict.remove(k);
+        await _docCache.remove(k)?.dispose();
+      } else {
+        _pendingEvict.add(k);
+      }
+    }
+  }
+
+  /// Exposed for unit testing PNG encoding off the UI thread.
+  @visibleForTesting
+  Future<Uint8List> encodeBgraToPng(int width, int height, Uint8List bgra) =>
+      _encodePng(width, height, bgra);
+
+  /// Clamps a detail-render sub-rectangle inside `[0..fullW) × [0..fullH)`.
+  @visibleForTesting
+  static ({int x, int y, int width, int height}) clampRegionRect({
+    required math.Point<double> p0,
+    required math.Point<double> p1,
+    required int fullW,
+    required int fullH,
+  }) {
+    final safeFullW = math.max(1, fullW);
+    final safeFullH = math.max(1, fullH);
+    final x = math.min(p0.x, p1.x).round().clamp(0, safeFullW - 1);
+    final y = math.min(p0.y, p1.y).round().clamp(0, safeFullH - 1);
+    final w = (math.max(p0.x, p1.x) - math.min(p0.x, p1.x))
+        .round()
+        .clamp(1, safeFullW - x);
+    final h = (math.max(p0.y, p1.y) - math.min(p0.y, p1.y))
+        .round()
+        .clamp(1, safeFullH - y);
+    return (x: x, y: y, width: w, height: h);
   }
 
   /// Renders [pageIndex] of the PDF at [pdfPath] at [dpi], returning the
@@ -319,6 +416,9 @@ class RenderService {
   }) async {
     final doc = await _openDoc(pdfPath);
     try {
+      if (georef.pageIndex < 0 || georef.pageIndex >= doc.pages.length) {
+        throw RangeError.index(georef.pageIndex, doc.pages, 'pageIndex');
+      }
       final page = doc.pages[georef.pageIndex];
       var wPx = (georef.pageWidthPt * dpi / 72).round();
       var hPx = (georef.pageHeightPt * dpi / 72).round();
@@ -338,6 +438,8 @@ class RenderService {
         wPx = (wPx * scale).round();
         hPx = (hPx * scale).round();
       }
+      wPx = math.max(1, wPx);
+      hPx = math.max(1, hPx);
       final image = await page.render(
         fullWidth: wPx.toDouble(),
         fullHeight: hPx.toDouble(),
@@ -365,7 +467,7 @@ class RenderService {
         image.dispose();
       }
     } finally {
-      _releaseDoc(pdfPath);
+      await _releaseDoc(pdfPath);
     }
   }
 
@@ -387,6 +489,9 @@ class RenderService {
   }) async {
     final doc = await _openDoc(pdfPath);
     try {
+      if (georef.pageIndex < 0 || georef.pageIndex >= doc.pages.length) {
+        throw RangeError.index(georef.pageIndex, doc.pages, 'pageIndex');
+      }
       final page = doc.pages[georef.pageIndex];
       // 1. lon/lat bbox -> PDF user space (points), via inverse projection
       //    and inverse affine. Take the bbox of the 4 corners.
@@ -445,6 +550,9 @@ class RenderService {
       final rys = rpts.map((p) => p.y);
       final rwPt = rxs.reduce(math.max) - rxs.reduce(math.min);
       final rhPt = rys.reduce(math.max) - rys.reduce(math.min);
+      if (!rwPt.isFinite || !rhPt.isFinite || rwPt <= 0 || rhPt <= 0) {
+        throw StateError('Detail region is empty');
+      }
       var scale = targetWidthPx / rwPt;
       final regionLongEdge = math.max(rwPt, rhPt) * scale;
       const maxRegionEdge = 2048.0;
@@ -458,8 +566,8 @@ class RenderService {
       if (virtualLongEdge > maxVirtualEdge) {
         scale *= maxVirtualEdge / virtualLongEdge;
       }
-      final fullW = (rotWpt * scale).round();
-      final fullH = (rotHpt * scale).round();
+      final fullW = math.max(1, (rotWpt * scale).round());
+      final fullH = math.max(1, (rotHpt * scale).round());
 
       // 3. Sub-rectangle in virtual pixels.
       final p0 = userToRotatedPx(
@@ -480,22 +588,13 @@ class RenderService {
         rotation: georef.rotation,
         fullH: fullH.toDouble(),
       );
-      var x = math.min(p0.x, p1.x).round().clamp(0, fullW);
-      var y = math.min(p0.y, p1.y).round().clamp(0, fullH);
-      var w = (math.max(p0.x, p1.x) - math.min(p0.x, p1.x)).round().clamp(
-        1,
-        fullW - x,
-      );
-      var h = (math.max(p0.y, p1.y) - math.min(p0.y, p1.y)).round().clamp(
-        1,
-        fullH - y,
-      );
+      final rect = clampRegionRect(p0: p0, p1: p1, fullW: fullW, fullH: fullH);
 
       final image = await page.render(
-        x: x,
-        y: y,
-        width: w,
-        height: h,
+        x: rect.x,
+        y: rect.y,
+        width: rect.width,
+        height: rect.height,
         fullWidth: fullW.toDouble(),
         fullHeight: fullH.toDouble(),
         backgroundColor: 0x00000000,
@@ -507,10 +606,10 @@ class RenderService {
         final png = await _encodePng(image.width, image.height, image.pixels);
         final corners = _cornersForRect(
           georef: georef,
-          x: x.toDouble(),
-          y: y.toDouble(),
-          w: w.toDouble(),
-          h: h.toDouble(),
+          x: rect.x.toDouble(),
+          y: rect.y.toDouble(),
+          w: rect.width.toDouble(),
+          h: rect.height.toDouble(),
           fullW: fullW.toDouble(),
           fullH: fullH.toDouble(),
         );
@@ -524,7 +623,7 @@ class RenderService {
         image.dispose();
       }
     } finally {
-      _releaseDoc(pdfPath);
+      await _releaseDoc(pdfPath);
     }
   }
 
@@ -599,6 +698,20 @@ class RenderService {
   }
 }
 
+class _ParsedGeoPdf {
+  _ParsedGeoPdf(this.georefs, this.pageErrors);
+  final List<PageGeoref> georefs;
+  final List<String> pageErrors;
+}
+
+_ParsedGeoPdf _parseGeoPdfFile(String sourcePath) {
+  final bytes = File(sourcePath).readAsBytesSync();
+  final parser = PdfParser.parse(bytes);
+  final extractor = GeorefExtractor(parser);
+  final georefs = extractor.extractAll();
+  return _ParsedGeoPdf(georefs, List<String>.of(extractor.pageErrors));
+}
+
 /// Import pipeline: pick PDF -> copy into app storage -> parse
 /// georeferencing -> register in the library.
 class ImportService {
@@ -631,16 +744,12 @@ class ImportService {
     final fileName = sourcePath.split(Platform.pathSeparator).last;
     final dest = File('${dir.path}/maps/$id.pdf');
 
-    // Parse the picked file first: a PDF with no georeferencing (or a
-    // corrupt file) fails before any copy is made, so failed imports
-    // leave no orphan behind — and the file is only read once.
-    onProgress('Reading PDF structure…');
-    final bytes = await File(sourcePath).readAsBytes();
-    final parser = PdfParser.parse(bytes);
-
-    onProgress('Extracting georeferencing…');
-    final extractor = GeorefExtractor(parser);
-    final georefs = extractor.extractAll();
+    // Parse on a background isolate first: a PDF with no georeferencing
+    // (or a corrupt file) fails before any copy is made and never freezes
+    // the UI thread on large PDFs.
+    onProgress('Reading PDF georeferencing…');
+    final parsed = await compute(_parseGeoPdfFile, sourcePath);
+    final georefs = parsed.georefs;
     if (georefs.isEmpty) {
       throw StateError(
         'No georeferencing found in this PDF. Patok reads OGC '
@@ -684,7 +793,7 @@ class ImportService {
         // Pages whose georeferencing was broken are skipped, not fatal —
         // carry the reasons on the result so the import screen can tell
         // the user instead of silently dropping them.
-        skippedPages: List<String>.of(extractor.pageErrors),
+        skippedPages: parsed.pageErrors,
       );
       onProgress('Saving to library…');
       await _library.add(map);
@@ -721,6 +830,14 @@ class ImportService {
     if (files.isEmpty) return null;
     final path = files.single.path;
     if (path == null) throw StateError('Picked file has no path');
+    return parseDxfAtPath(path, onProgress);
+  }
+
+  /// Parses a DXF file at [path] on a background isolate.
+  Future<DxfParseResult> parseDxfAtPath(
+    String path,
+    void Function(String message) onProgress,
+  ) async {
     onProgress('Parsing DXF…');
     // Parsing runs on a background isolate: a multi-MB DXF used to
     // freeze the UI for seconds, and the progress UI never painted.
@@ -750,34 +867,33 @@ class ImportService {
     if (!await dxfDir.exists()) await dxfDir.create(recursive: true);
     final dxfFile = File('${dxfDir.path}/$id.dxf');
     final cacheFile = File('${dxfDir.path}/$id.json');
+    final cacheTmp = File('${cacheFile.path}.tmp');
     await File(parsed.sourcePath).copy(dxfFile.path);
 
     try {
-      // Projection runs on a background isolate so the progress UI
-      // paints and the app stays responsive on large drawings. The
-      // per-500-entity progress callback can't cross isolates, so the
-      // sheet shows an indeterminate "Projecting geometry…" instead.
-      onProgress('Projecting geometry…');
+      // Projection + JSON encoding + atomic cache write all run on a
+      // background isolate so large drawings neither block the UI thread
+      // nor duplicate huge feature maps across isolates.
+      onProgress('Projecting geometry & writing cache…');
       final projected = await compute(
-        _projectDxfFeatures,
-        _DxfProjectArgs(doc: parsed.doc, crsJson: crs.toJson()),
+        _projectAndWriteDxf,
+        _DxfProjectArgs(
+          doc: parsed.doc,
+          crsJson: crs.toJson(),
+          cachePath: cacheFile.path,
+        ),
       );
-      final features = projected.features;
-      final bounds = projected.bounds;
-      if (features.isEmpty) {
+      if (projected.layers.isEmpty) {
         throw StateError('Nothing renderable survived the projection.');
       }
-
-      onProgress('Writing cache…');
-      await writeDxfCache(dir, id, features);
 
       final imp = DxfImport(
         id: id,
         name: name,
         fileName: parsed.fileName,
         crs: crs,
-        bounds: bounds,
-        cadLayers: {for (final k in features.keys) k: true},
+        bounds: projected.bounds,
+        cadLayers: {for (final k in projected.layers) k: true},
       );
       onProgress('Saving to library…');
       await _library.addDxf(imp);
@@ -786,7 +902,7 @@ class ImportService {
       // Projection, cache write or library save failed: remove the
       // copied source (and any partial cache) so a failed import leaves
       // no orphan files behind.
-      for (final f in [dxfFile, cacheFile]) {
+      for (final f in [dxfFile, cacheFile, cacheTmp]) {
         try {
           if (await f.exists()) await f.delete();
         } catch (_) {}
@@ -796,30 +912,42 @@ class ImportService {
   }
 }
 
-/// Arguments for [_projectDxfFeatures]: plain data only, so they can
+/// Arguments for [_projectAndWriteDxf]: plain data only, so they can
 /// cross to a background isolate. The CRS travels as JSON — its proj4
 /// [Projection] object is not isolate-sendable — and is rebuilt inside
 /// the isolate.
 class _DxfProjectArgs {
-  _DxfProjectArgs({required this.doc, required this.crsJson});
+  _DxfProjectArgs({
+    required this.doc,
+    required this.crsJson,
+    required this.cachePath,
+  });
   final DxfDocument doc;
   final Map<String, dynamic> crsJson;
+  final String cachePath;
 }
 
 class _ProjectedDxf {
-  _ProjectedDxf(this.features, this.bounds);
-  final Map<String, List<Map<String, dynamic>>> features;
+  _ProjectedDxf(this.layers, this.bounds);
+  final List<String> layers;
   final List<double> bounds;
 }
 
-_ProjectedDxf _projectDxfFeatures(_DxfProjectArgs args) {
+_ProjectedDxf _projectAndWriteDxf(_DxfProjectArgs args) {
   final bounds = <double>[];
   final features = buildDxfFeatures(
     args.doc,
     DxfCrs.fromJson(args.crsJson),
     bounds,
   );
-  return _ProjectedDxf(features, bounds);
+  if (features.isNotEmpty) {
+    final target = File(args.cachePath);
+    target.parent.createSync(recursive: true);
+    final tmp = File('${args.cachePath}.tmp');
+    tmp.writeAsStringSync(jsonEncode(features), flush: true);
+    tmp.renameSync(args.cachePath);
+  }
+  return _ProjectedDxf(features.keys.toList(), bounds);
 }
 
 /// Small page previews for library cards, cached on disk under
@@ -899,12 +1027,16 @@ class LocationService {
         ),
       ).timeout(const Duration(seconds: 15));
     } catch (_) {
-      final last = await Geolocator.getLastKnownPosition();
-      if (last == null) return null;
-      if (DateTime.now().difference(last.timestamp) > maxLastKnownAge) {
+      try {
+        final last = await Geolocator.getLastKnownPosition();
+        if (last == null) return null;
+        if (DateTime.now().difference(last.timestamp) > maxLastKnownAge) {
+          return null;
+        }
+        return last;
+      } catch (_) {
         return null;
       }
-      return last;
     }
   }
 
@@ -941,7 +1073,14 @@ class LocationService {
       ),
     ).listen(
       (p) => _positionController?.add(p),
-      onError: (_) {},
+      onError: (Object e, StackTrace st) {
+        _positionSub = null;
+        _positionController?.addError(e, st);
+      },
+      onDone: () {
+        _positionSub = null;
+      },
+      cancelOnError: true,
     );
   }
 
@@ -985,7 +1124,14 @@ class LocationService {
       ),
     ).listen(
       (p) => _rawController?.add(p),
-      onError: (_) {},
+      onError: (Object e, StackTrace st) {
+        _rawSub = null;
+        _rawController?.addError(e, st);
+      },
+      onDone: () {
+        _rawSub = null;
+      },
+      cancelOnError: true,
     );
   }
 
@@ -1007,17 +1153,27 @@ class LocationService {
       _startRawPositionUpdates();
     }
   }
+
+  void dispose() {
+    _stopPositionUpdates();
+    _stopRawPositionUpdates();
+    _positionController?.close();
+    _rawController?.close();
+  }
 }
 
 /// Records a GPS track: explicit start/stop, positions collected from the
-/// shared position stream. The live points are exposed so the map can draw
-/// the in-progress track; [stop] returns a [Measurement] to save.
+/// shared position stream, with periodic disk checkpointing so a crash or
+/// OS kill doesn't lose a field track.
 class TrackRecorder {
   TrackRecorder(this._locationService);
   final LocationService _locationService;
 
   final ValueNotifier<bool> isRecording = ValueNotifier(false);
   final ValueNotifier<int> pointCount = ValueNotifier(0);
+
+  /// True when an interrupted recording left >= 2 unsaved points in memory.
+  final ValueNotifier<bool> hasUnsavedTrack = ValueNotifier(false);
 
   /// When the current recording started (null when idle).
   DateTime? startTime;
@@ -1035,6 +1191,10 @@ class TrackRecorder {
 
   StreamSubscription<Position>? _sub;
   final List<List<double>> _points = [];
+  bool _starting = false;
+  final _SaveQueue _checkpointQueue = _SaveQueue();
+
+  bool get hasPartialPoints => !isRecording.value && _points.length >= 2;
 
   static const _trackChannel = MethodChannel('patok/track');
 
@@ -1047,52 +1207,75 @@ class TrackRecorder {
     } catch (_) {}
   }
 
-  Future<void> start() async {
-    if (isRecording.value) return;
-    if (!await _locationService.ensurePermission()) {
-      throw StateError('Location permission denied');
+  Future<File?> _checkpointFile() async {
+    try {
+      final dir = await _appDir();
+      return File('${dir.path}/active_track.json');
+    } catch (_) {
+      return null;
     }
-    _points.clear();
-    pointCount.value = 0;
-    livePoints.value = UnmodifiableListView<List<double>>(_points);
-    // The stream may be paused because the map tab is hidden; recording
-    // needs live fixes wherever it is started from, so resume first.
-    _locationService.startPositionUpdates();
-    _sub = _locationService.positionStream().listen(
-      (p) {
-        _points.add([p.longitude, p.latitude]);
-        pointCount.value = _points.length;
-        livePoints.value = UnmodifiableListView<List<double>>(_points);
-      },
-      onError: (_) {
-        // The platform stream died (e.g. permission revoked): stop
-        // collecting so the recording state doesn't lie, but keep the
-        // points so stop() can still save the partial track.
-        _sub?.cancel();
-        _sub = null;
-        isRecording.value = false;
-        startTime = null;
-        _setForegroundTracking(false);
-      },
-    );
-    startTime = DateTime.now();
-    isRecording.value = true;
-    _setForegroundTracking(true);
   }
 
-  /// Stops recording and returns the track as a [Measurement], or null
-  /// when too few points were collected.
-  Future<Measurement?> stop(String name) async {
-    await _sub?.cancel();
-    _sub = null;
-    isRecording.value = false;
-    startTime = null;
-    _setForegroundTracking(false);
-    final points = List<List<double>>.of(_points);
-    _points.clear();
-    pointCount.value = 0;
-    livePoints.value = const [];
-    if (points.length < 2) return null;
+  void _scheduleCheckpoint() {
+    if (_points.length < 2) return;
+    final snapshot = [for (final p in _points) List<double>.of(p)];
+    final started = (startTime ?? DateTime.now()).toIso8601String();
+    _checkpointQueue.run(() async {
+      final f = await _checkpointFile();
+      if (f == null) return;
+      await _writeFileAtomic(
+        f,
+        jsonEncode({'startTime': started, 'points': snapshot}),
+      );
+    }).catchError((_) {});
+  }
+
+  Future<void> _deleteCheckpoint() => _checkpointQueue.run(() async {
+        final f = await _checkpointFile();
+        if (f != null && await f.exists()) {
+          await f.delete();
+        }
+      }).catchError((_) {});
+
+  /// Checks for an unfinished track checkpoint from a killed session.
+  /// Returns the recovered [Measurement] (and clears the checkpoint file),
+  /// or null if nothing usable was found.
+  Future<Measurement?> recoverCrashedTrack() async {
+    if (isRecording.value || _points.isNotEmpty) return null;
+    final f = await _checkpointFile();
+    if (f == null || !await f.exists()) return null;
+    try {
+      final decoded = jsonDecode(await f.readAsString());
+      await _deleteCheckpoint();
+      if (decoded is! Map) return null;
+      final rawPts = decoded['points'] as List?;
+      if (rawPts == null || rawPts.length < 2) return null;
+      final pts = <List<double>>[];
+      for (final p in rawPts) {
+        if (p is List && p.length >= 2) {
+          final lon = (p[0] as num).toDouble();
+          final lat = (p[1] as num).toDouble();
+          if (lon.isFinite && lat.isFinite) pts.add([lon, lat]);
+        }
+      }
+      if (pts.length < 2) return null;
+      final startStr = decoded['startTime'] as String?;
+      final stamp = startStr != null && startStr.length >= 16
+          ? startStr.substring(0, 16).replaceFirst('T', ' ')
+          : DateTime.now().toIso8601String().substring(0, 10);
+      return Measurement(
+        id: _uuid.v4(),
+        name: 'Recovered track $stamp',
+        points: pts,
+        lengthMeters: _totalDistance(pts),
+      );
+    } catch (_) {
+      await _deleteCheckpoint();
+      return null;
+    }
+  }
+
+  static double _totalDistance(List<List<double>> points) {
     var total = 0.0;
     for (var i = 1; i < points.length; i++) {
       total += Geolocator.distanceBetween(
@@ -1102,28 +1285,110 @@ class TrackRecorder {
         points[i][0],
       );
     }
+    return total;
+  }
+
+  Future<void> start() async {
+    if (isRecording.value || _starting) return;
+    _starting = true;
+    try {
+      if (!await _locationService.ensurePermission()) {
+        throw StateError('Location permission denied');
+      }
+      _points.clear();
+      pointCount.value = 0;
+      hasUnsavedTrack.value = false;
+      livePoints.value = UnmodifiableListView<List<double>>(_points);
+      await _deleteCheckpoint();
+      // The stream may be paused because the map tab is hidden; recording
+      // needs live fixes wherever it is started from, so resume first.
+      _locationService.startPositionUpdates();
+      _sub = _locationService.positionStream().listen(
+        (p) {
+          _points.add([p.longitude, p.latitude]);
+          pointCount.value = _points.length;
+          livePoints.value = UnmodifiableListView<List<double>>(_points);
+          if (_points.length == 2 || _points.length % 10 == 0) {
+            _scheduleCheckpoint();
+          }
+        },
+        onError: (_) {
+          // The platform stream died (e.g. permission revoked): stop
+          // collecting so the recording state doesn't lie, keep the
+          // points + checkpoint so the user can save the partial track.
+          _sub?.cancel();
+          _sub = null;
+          isRecording.value = false;
+          startTime = null;
+          _setForegroundTracking(false);
+          if (_points.length >= 2) {
+            hasUnsavedTrack.value = true;
+            _scheduleCheckpoint();
+          }
+        },
+      );
+      startTime = DateTime.now();
+      isRecording.value = true;
+      _setForegroundTracking(true);
+    } finally {
+      _starting = false;
+    }
+  }
+
+  /// Stops recording and returns the track as a [Measurement], or null
+  /// when too few points were collected.
+  Future<Measurement?> stop(String name) async {
+    await _sub?.cancel();
+    _sub = null;
+    isRecording.value = false;
+    startTime = null;
+    hasUnsavedTrack.value = false;
+    _setForegroundTracking(false);
+    final points = List<List<double>>.of(_points);
+    _points.clear();
+    pointCount.value = 0;
+    livePoints.value = const [];
+    await _deleteCheckpoint();
+    if (points.length < 2) return null;
     return Measurement(
       id: _uuid.v4(),
       name: name,
       points: points,
-      lengthMeters: total,
+      lengthMeters: _totalDistance(points),
     );
   }
+
+  /// Saves collected points after an interrupted recording.
+  Future<Measurement?> savePartial(String name) => stop(name);
+
+  /// Discards any interrupted partial track points.
+  Future<void> discardPartial() => cancel();
 
   Future<void> cancel() async {
     await _sub?.cancel();
     _sub = null;
     isRecording.value = false;
     startTime = null;
+    hasUnsavedTrack.value = false;
     _setForegroundTracking(false);
     _points.clear();
     pointCount.value = 0;
     livePoints.value = const [];
+    await _deleteCheckpoint();
+  }
+
+  void dispose() {
+    _sub?.cancel();
+    _sub = null;
+    isRecording.dispose();
+    pointCount.dispose();
+    hasUnsavedTrack.dispose();
+    livePoints.dispose();
   }
 }
 
 /// App settings backed by SharedPreferences.
-class SettingsService {
+class SettingsService extends ChangeNotifier {
   SettingsService._(this._prefs) {
     _sunlightMode.value = _prefs.getBool('sunlightMode') ?? false;
   }
@@ -1140,6 +1405,7 @@ class SettingsService {
   Future<void> setSunlightMode(bool v) async {
     await _prefs.setBool('sunlightMode', v);
     _sunlightMode.value = v;
+    notifyListeners();
   }
 
   /// Render DPI for map overlays (96 / 150 / 300). Out-of-range values
@@ -1149,20 +1415,36 @@ class SettingsService {
     return v.clamp(96, 300).toDouble();
   }
 
-  Future<void> setRenderDpi(double v) =>
-      _prefs.setDouble('renderDpi', v.clamp(96, 300).toDouble());
+  Future<void> setRenderDpi(double v) async {
+    await _prefs.setDouble('renderDpi', v.clamp(96, 300).toDouble());
+    notifyListeners();
+  }
 
-  /// 'utm' or 'latlon'.
-  String get coordFormat => _prefs.getString('coordFormat') ?? 'utm';
-  Future<void> setCoordFormat(String v) => _prefs.setString('coordFormat', v);
+  /// 'utm' or 'latlon'. Corrupt values fall back to 'utm'.
+  String get coordFormat {
+    final v = _prefs.getString('coordFormat');
+    return (v == 'latlon' || v == 'utm') ? v! : 'utm';
+  }
+
+  Future<void> setCoordFormat(String v) async {
+    final safe = (v == 'latlon' || v == 'utm') ? v : 'utm';
+    await _prefs.setString('coordFormat', safe);
+    notifyListeners();
+  }
 
   bool get showUtmGrid => _prefs.getBool('showUtmGrid') ?? false;
-  Future<void> setShowUtmGrid(bool v) => _prefs.setBool('showUtmGrid', v);
+  Future<void> setShowUtmGrid(bool v) async {
+    await _prefs.setBool('showUtmGrid', v);
+    notifyListeners();
+  }
 
   /// High-detail re-render of the visible map region when zoomed in
   /// (keeps PDF text sharp like a native viewer). Default on.
   bool get detailZoom => _prefs.getBool('detailZoom') ?? true;
-  Future<void> setDetailZoom(bool v) => _prefs.setBool('detailZoom', v);
+  Future<void> setDetailZoom(bool v) async {
+    await _prefs.setBool('detailZoom', v);
+    notifyListeners();
+  }
 
   /// Last DXF import UTM zone/hemisphere (remembered for next import).
   /// Zones are 1..60; out-of-range values are clamped, never trusted.
@@ -1175,6 +1457,7 @@ class SettingsService {
   Future<void> setLastDxfUtm(int zone, bool south) async {
     await _prefs.setInt('lastDxfUtmZone', zone.clamp(1, 60));
     await _prefs.setBool('lastDxfUtmSouth', south);
+    notifyListeners();
   }
 }
 
@@ -1188,19 +1471,23 @@ class GnssService {
 
   void start() {
     if (_sub != null) return;
-    _sub = _channel.receiveBroadcastStream().listen((event) {
-      try {
-        final m = Map<String, dynamic>.from(event as Map);
-        satellites.value =
-            ((m['used'] as num).toInt(), (m['total'] as num).toInt());
-      } catch (_) {}
-    }, onError: (_) {
-      // The native side errors when location permission is missing
-      // (SecurityException). The stream is dead after an error, so
-      // clear the subscription: a later ensureStarted() can retry
-      // instead of the count staying blank for the whole session.
-      _sub = null;
-    });
+    _sub = _channel.receiveBroadcastStream().listen(
+      (event) {
+        try {
+          final m = Map<String, dynamic>.from(event as Map);
+          satellites.value =
+              ((m['used'] as num).toInt(), (m['total'] as num).toInt());
+        } catch (_) {}
+      },
+      onError: (_) {
+        // The native side errors when location permission is missing
+        // (SecurityException). Clear and cancel the subscription so a
+        // later ensureStarted() can retry cleanly.
+        _sub?.cancel();
+        _sub = null;
+      },
+      cancelOnError: true,
+    );
   }
 
   /// Starts the stream if it isn't running. The first start() happens
@@ -1220,10 +1507,15 @@ class GnssService {
     // Don't keep a stale satellite count after stopping.
     satellites.value = null;
   }
+
+  void dispose() {
+    stop();
+    satellites.dispose();
+  }
 }
 
 /// Simple JSON store for waypoints and measurements.
-class FieldDataStore {
+class FieldDataStore extends ChangeNotifier {
   FieldDataStore._(this._dir);
   final Directory _dir;
 
@@ -1250,17 +1542,18 @@ class FieldDataStore {
     }
   }
 
-  Future<void> saveWaypoints(List<Waypoint> wps) {
+  Future<void> saveWaypoints(List<Waypoint> wps) async {
     // Snapshot: the caller may keep mutating its list while the write
     // is queued behind another save.
     final snapshot = List<Waypoint>.of(wps);
-    return _saveQueue.run(() async {
+    await _saveQueue.run(() async {
       final f = File('${_dir.path}/waypoints.json');
       await _writeFileAtomic(
         f,
         jsonEncode(snapshot.map((w) => w.toJson()).toList()),
       );
     });
+    notifyListeners();
   }
 
   Future<List<Measurement>> measurements() async {
@@ -1280,14 +1573,15 @@ class FieldDataStore {
     }
   }
 
-  Future<void> saveMeasurements(List<Measurement> ms) {
+  Future<void> saveMeasurements(List<Measurement> ms) async {
     final snapshot = List<Measurement>.of(ms);
-    return _saveQueue.run(() async {
+    await _saveQueue.run(() async {
       final f = File('${_dir.path}/measurements.json');
       await _writeFileAtomic(
         f,
         jsonEncode(snapshot.map((m) => m.toJson()).toList()),
       );
     });
+    notifyListeners();
   }
 }

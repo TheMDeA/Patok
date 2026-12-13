@@ -13,6 +13,8 @@ import 'dart:math' as math;
 
 import 'package:proj4dart/proj4dart.dart' as proj4;
 
+import '../refresh_guard.dart';
+
 /// Suggests the UTM zone number for a longitude (clamped to 1..60).
 int utmZoneFor(double lon) {
   final zone = ((lon + 180) / 6).floor() + 1;
@@ -140,8 +142,8 @@ class DxfLocalGrid extends DxfCrs {
 
   @override
   (double lon, double lat) toLonLat(double easting, double northing) {
-    final c = math.cos(_sol.theta);
-    final s = math.sin(_sol.theta);
+    final c = _sol.cosTheta;
+    final s = _sol.sinTheta;
     final ux = _sol.tx + _sol.scale * (c * easting - s * northing);
     final uy = _sol.ty + _sol.scale * (s * easting + c * northing);
     return _utm.toLonLat(ux, uy);
@@ -197,7 +199,14 @@ class DxfLocalGrid extends DxfCrs {
     final s = math.sin(theta);
     final tx = u1.$1 - scale * (c * e1 - s * n1);
     final ty = u1.$2 - scale * (s * e1 + c * n1);
-    return _Solution(scale: scale, theta: theta, tx: tx, ty: ty);
+    return _Solution(
+      scale: scale,
+      theta: theta,
+      cosTheta: c,
+      sinTheta: s,
+      tx: tx,
+      ty: ty,
+    );
   }
 
   static (double, double) _toUtm(DxfUtm utm, double lon, double lat) {
@@ -229,11 +238,15 @@ class _Solution {
   const _Solution({
     required this.scale,
     required this.theta,
+    required this.cosTheta,
+    required this.sinTheta,
     required this.tx,
     required this.ty,
   });
   final double scale;
   final double theta;
+  final double cosTheta;
+  final double sinTheta;
   final double tx;
   final double ty;
 }
@@ -243,6 +256,7 @@ class _Solution {
 class DxfLocalGridStore {
   DxfLocalGridStore._(this._file);
   final File _file;
+  final _saveQueue = SerialQueue();
 
   static Future<DxfLocalGridStore> load(Directory dir) async =>
       DxfLocalGridStore._(File('${dir.path}/dxf_local_grids.json'));
@@ -267,13 +281,14 @@ class DxfLocalGridStore {
     return grids;
   }
 
-  Future<void> saveAll(List<DxfLocalGrid> grids) async {
-    // Atomic write: a crash mid-write must not leave a truncated file
-    // behind (which the next load would read as "no grids at all").
-    final tmp = File('${_file.path}.tmp');
-    await tmp.writeAsString(
-      jsonEncode(grids.map((g) => g.toJson()).toList()),
-    );
-    await tmp.rename(_file.path);
-  }
+  Future<void> saveAll(List<DxfLocalGrid> grids) => _saveQueue.run(() async {
+        // Atomic write: a crash mid-write must not leave a truncated file
+        // behind (which the next load would read as "no grids at all").
+        final tmp = File('${_file.path}.tmp');
+        await tmp.writeAsString(
+          jsonEncode(grids.map((g) => g.toJson()).toList()),
+          flush: true,
+        );
+        await tmp.rename(_file.path);
+      });
 }

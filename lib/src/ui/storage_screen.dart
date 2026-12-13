@@ -1,15 +1,16 @@
 import 'dart:io';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../dxf/dxf_import.dart';
+import '../formatters.dart';
 import '../models.dart';
 import '../theme.dart';
+import '../update_service.dart';
 import 'app_scope.dart';
 
-/// Storage manager: per-map disk usage (PDF + cached thumbnail) and
-/// per-drawing usage (DXF + geometry cache) with a one-tap clear of
-/// regenerable previews.
+/// Storage manager: per-map disk usage (PDF + cached thumbnail), per-drawing
+/// usage (DXF + geometry cache), and cached update APKs.
 class StorageScreen extends StatefulWidget {
   const StorageScreen({super.key});
 
@@ -36,13 +37,17 @@ class _DxfUsage {
 class _StorageScreenState extends State<StorageScreen> {
   List<_MapUsage> _usage = [];
   List<_DxfUsage> _dxfUsage = [];
+  int _updateApkBytes = 0;
   bool _loading = true;
   bool _clearing = false;
+  bool _clearingApk = false;
 
   @override
   void initState() {
     super.initState();
-    _reload();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _reload();
+    });
   }
 
   Future<int> _sizeOf(File f) async {
@@ -54,6 +59,7 @@ class _StorageScreenState extends State<StorageScreen> {
   }
 
   Future<void> _reload() async {
+    if (!mounted) return;
     setState(() => _loading = true);
     final scope = AppScope.of(context);
     final usage = <_MapUsage>[];
@@ -72,10 +78,12 @@ class _StorageScreenState extends State<StorageScreen> {
       dxfUsage.add(_DxfUsage(d, dxfBytes, cacheBytes));
     }
     dxfUsage.sort((a, b) => b.total.compareTo(a.total));
+    final updateBytes = await cachedUpdateBytes();
     if (mounted) {
       setState(() {
         _usage = usage;
         _dxfUsage = dxfUsage;
+        _updateApkBytes = updateBytes;
         _loading = false;
       });
     }
@@ -88,6 +96,7 @@ class _StorageScreenState extends State<StorageScreen> {
       for (final u in _usage) {
         await scope.thumbnailService.deleteThumbnail(u.map.id);
       }
+      PaintingBinding.instance.imageCache.clear();
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
@@ -96,22 +105,35 @@ class _StorageScreenState extends State<StorageScreen> {
         );
       }
     } finally {
-      if (mounted) setState(() => _clearing = false);
-      await _reload();
+      if (mounted) {
+        setState(() => _clearing = false);
+        await _reload();
+      }
     }
   }
 
-  String _fmt(int bytes) {
-    if (bytes < 1024) return '$bytes B';
-    if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
-    return '${(bytes / 1024 / 1024).toStringAsFixed(1)} MB';
+  Future<void> _clearUpdateApks() async {
+    setState(() => _clearingApk = true);
+    try {
+      await pruneOldApks();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Cached update installer cleared')),
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _clearingApk = false);
+        await _reload();
+      }
+    }
   }
 
   @override
   Widget build(BuildContext context) {
     final mapsTotal = _usage.fold<int>(0, (s, u) => s + u.total);
     final dxfTotal = _dxfUsage.fold<int>(0, (s, u) => s + u.total);
-    final total = mapsTotal + dxfTotal;
+    final total = mapsTotal + dxfTotal + _updateApkBytes;
     final thumbs = _usage.fold<int>(0, (s, u) => s + u.thumbBytes);
     return Scaffold(
       appBar: AppBar(title: const Text('Storage')),
@@ -130,7 +152,7 @@ class _StorageScreenState extends State<StorageScreen> {
                             style: Theme.of(context).textTheme.titleMedium),
                         const SizedBox(height: 4),
                         Text(
-                          _fmt(total),
+                          formatBytes(total),
                           style: Theme.of(context)
                               .textTheme
                               .headlineSmall
@@ -138,7 +160,8 @@ class _StorageScreenState extends State<StorageScreen> {
                         ),
                         const SizedBox(height: 4),
                         Text(
-                          'Maps ${_fmt(mapsTotal)} · DXF drawings ${_fmt(dxfTotal)}',
+                          'Maps ${formatBytes(mapsTotal)} · DXF ${formatBytes(dxfTotal)}'
+                          '${_updateApkBytes > 0 ? ' · Updates ${formatBytes(_updateApkBytes)}' : ''}',
                           style: Theme.of(context).textTheme.bodySmall,
                         ),
                         const SizedBox(height: 12),
@@ -157,9 +180,29 @@ class _StorageScreenState extends State<StorageScreen> {
                                   )
                                 : const Icon(Icons.cleaning_services_outlined),
                             label: Text(
-                                'Clear cached previews (${_fmt(thumbs)})'),
+                                'Clear cached previews (${formatBytes(thumbs)})'),
                           ),
                         ),
+                        if (_updateApkBytes > 0) ...[
+                          const SizedBox(height: 8),
+                          SizedBox(
+                            width: double.infinity,
+                            child: OutlinedButton.icon(
+                              onPressed:
+                                  _clearingApk ? null : _clearUpdateApks,
+                              icon: _clearingApk
+                                  ? const SizedBox(
+                                      width: 16,
+                                      height: 16,
+                                      child: CircularProgressIndicator(
+                                          strokeWidth: 2),
+                                    )
+                                  : const Icon(Icons.delete_sweep_outlined),
+                              label: Text(
+                                  'Clear cached updates (${formatBytes(_updateApkBytes)})'),
+                            ),
+                          ),
+                        ],
                         const SizedBox(height: 4),
                         Text(
                           'Previews rebuild automatically when you open '
@@ -179,11 +222,10 @@ class _StorageScreenState extends State<StorageScreen> {
                       title: Text(u.map.name,
                           maxLines: 1, overflow: TextOverflow.ellipsis),
                       subtitle: Text(
-                          'Map file ${_fmt(u.pdfBytes)} · Preview ${_fmt(u.thumbBytes)}'),
+                          'Map file ${formatBytes(u.pdfBytes)} · Preview ${formatBytes(u.thumbBytes)}'),
                       trailing: Text(
-                        _fmt(u.total),
-                        style:
-                            const TextStyle(fontWeight: FontWeight.w600),
+                        formatBytes(u.total),
+                        style: const TextStyle(fontWeight: FontWeight.w600),
                       ),
                     ),
                   ),
@@ -212,11 +254,10 @@ class _StorageScreenState extends State<StorageScreen> {
                         title: Text(u.drawing.name,
                             maxLines: 1, overflow: TextOverflow.ellipsis),
                         subtitle: Text(
-                            'Drawing file ${_fmt(u.dxfBytes)} · Geometry cache ${_fmt(u.cacheBytes)}'),
+                            'Drawing file ${formatBytes(u.dxfBytes)} · Geometry cache ${formatBytes(u.cacheBytes)}'),
                         trailing: Text(
-                          _fmt(u.total),
-                          style:
-                              const TextStyle(fontWeight: FontWeight.w600),
+                          formatBytes(u.total),
+                          style: const TextStyle(fontWeight: FontWeight.w600),
                         ),
                       ),
                     ),

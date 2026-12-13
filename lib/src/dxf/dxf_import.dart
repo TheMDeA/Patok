@@ -123,16 +123,29 @@ Map<String, List<Map<String, dynamic>>> buildDxfFeatures(
     return (lon, lat);
   }
 
+  // Layer lookup with case-insensitive fallback (CAD editors often vary case).
+  final layersCi = <String, DxfLayer>{
+    for (final l in doc.layers.values) l.name.toLowerCase(): l,
+  };
+  DxfLayer? layerOf(String name) =>
+      doc.layers[name] ?? layersCi[name.toLowerCase()];
+
   // Layer colours are looked up once per CAD layer, not once per feature.
   final colorCache = <String, String>{};
   String colorOf(String layerName) => colorCache.putIfAbsent(layerName, () {
-        final idx = doc.layers[layerName]?.colorIndex ?? 7;
+        final idx = layerOf(layerName)?.colorIndex ?? 7;
         final argb = aciToArgb(idx);
         return '#${(argb & 0xFFFFFF).toRadixString(16).padLeft(6, '0').toUpperCase()}';
       });
 
-  void add(String layerName, Map<String, dynamic> geometry, String kind,
-      {String? text, double? height}) {
+  void add(
+    String layerName,
+    Map<String, dynamic> geometry,
+    String kind, {
+    String? text,
+    double? height,
+    double? rotation,
+  }) {
     final color = colorOf(layerName);
     (byLayer[layerName] ??= []).add({
       'type': 'Feature',
@@ -144,6 +157,8 @@ Map<String, List<Map<String, dynamic>>> buildDxfFeatures(
         // Label height in native units; the map sizes labels from it
         // when present and falls back to 12.0 pt for old caches.
         if (height != null && height.isFinite) 'height': height,
+        if (rotation != null && rotation.isFinite && rotation != 0)
+          'rotation': -rotation,
       },
     });
   }
@@ -165,8 +180,8 @@ Map<String, List<Map<String, dynamic>>> buildDxfFeatures(
   final total = doc.entities.length;
   for (var i = 0; i < total; i++) {
     final e = doc.entities[i];
-    // Layers turned off in CAD (negative ACI color) are not drawn.
-    if (doc.layers[e.layer]?.off ?? false) {
+    // Layers turned off or frozen in CAD are not drawn.
+    if (layerOf(e.layer)?.off ?? false) {
       if (onProgress != null && (i % 500 == 499 || i == total - 1)) {
         onProgress(i + 1, total);
       }
@@ -182,8 +197,11 @@ Map<String, List<Map<String, dynamic>>> buildDxfFeatures(
           if (g != null) add(e.layer, g, 'line');
         }
       case DxfCircle():
-        final g = lineGeom(e.toRing(), close: true);
-        if (g != null) add(e.layer, g, 'line');
+        final ring = e.toRing();
+        if (ring.length >= 2) {
+          final g = lineGeom(ring, close: true);
+          if (g != null) add(e.layer, g, 'line');
+        }
       case DxfArc():
         final pts = e.toPolyline();
         if (pts.length >= 2) {
@@ -194,15 +212,23 @@ Map<String, List<Map<String, dynamic>>> buildDxfFeatures(
         final rings = <List<List<double>>>[];
         for (final loop in loops) {
           final ring = <List<double>>[];
+          var valid = true;
           for (final p in loop) {
             final ll = proj(p);
-            if (ll != null) ring.add([ll.$1, ll.$2]);
-          }
-          if (ring.length >= 4) {
-            if (ring.first[0] != ring.last[0] ||
-                ring.first[1] != ring.last[1]) {
-              ring.add(ring.first);
+            if (ll == null) {
+              valid = false;
+              break;
             }
+            ring.add([ll.$1, ll.$2]);
+          }
+          if (!valid) continue;
+          if (ring.length >= 2 &&
+              ring.first[0] == ring.last[0] &&
+              ring.first[1] == ring.last[1]) {
+            ring.removeLast();
+          }
+          if (ring.length >= 3) {
+            ring.add(ring.first);
             rings.add(ring);
           }
         }
@@ -225,7 +251,7 @@ Map<String, List<Map<String, dynamic>>> buildDxfFeatures(
             'point',
           );
         }
-      case DxfText(:var position, :var text, :var height):
+      case DxfText(:var position, :var text, :var height, :var rotationDeg):
         final ll = proj(position);
         if (ll != null) {
           add(
@@ -237,6 +263,7 @@ Map<String, List<Map<String, dynamic>>> buildDxfFeatures(
             'label',
             text: text,
             height: height,
+            rotation: rotationDeg,
           );
         }
     }
@@ -252,13 +279,31 @@ Map<String, List<Map<String, dynamic>>> buildDxfFeatures(
 }
 
 double _ringArea(List<List<double>> ring) {
+  if (ring.length < 3) return 0;
+  final ox = ring[0][0];
+  final oy = ring[0][1];
   var sum = 0.0;
   for (var i = 0; i < ring.length; i++) {
     final p = ring[i];
     final q = ring[(i + 1) % ring.length];
-    sum += p[0] * q[1] - q[0] * p[1];
+    sum += (p[0] - ox) * (q[1] - oy) - (q[0] - ox) * (p[1] - oy);
   }
   return sum / 2;
+}
+
+bool _sampleInRing(List<List<double>> inner, List<List<double>> outer) {
+  if (inner.length >= 2) {
+    final a = inner[0];
+    for (var k = 1; k < inner.length; k++) {
+      final b = inner[k];
+      if (b[0] != a[0] || b[1] != a[1]) {
+        final mid = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+        if (_pointInRing(mid, outer)) return true;
+        break;
+      }
+    }
+  }
+  return _pointInRing(inner.first, outer);
 }
 
 /// Groups HATCH rings into polygons: a ring's parent is the smallest ring
@@ -270,15 +315,16 @@ double _ringArea(List<List<double>> ring) {
 List<List<List<List<double>>>> _groupHatchRings(
     List<List<List<double>>> rings) {
   final n = rings.length;
+  final areas = [for (final r in rings) _ringArea(r).abs()];
   final parent = List<int?>.filled(n, null);
   for (var i = 0; i < n; i++) {
-    final areaI = _ringArea(rings[i]).abs();
+    final areaI = areas[i];
     var bestArea = double.infinity;
     for (var j = 0; j < n; j++) {
       if (i == j) continue;
-      final areaJ = _ringArea(rings[j]).abs();
+      final areaJ = areas[j];
       if (areaJ <= areaI || areaJ >= bestArea) continue;
-      if (_pointInRing(rings[i].first, rings[j])) {
+      if (_sampleInRing(rings[i], rings[j])) {
         bestArea = areaJ;
         parent[i] = j;
       }
@@ -362,7 +408,10 @@ Future<void> writeDxfCache(
 ) async {
   final dir = Directory('${appDir.path}/dxf');
   if (!await dir.exists()) await dir.create(recursive: true);
-  await File('${dir.path}/$id.json').writeAsString(jsonEncode(features));
+  final target = File('${dir.path}/$id.json');
+  final tmp = File('${target.path}.tmp');
+  await tmp.writeAsString(jsonEncode(features), flush: true);
+  await tmp.rename(target.path);
 }
 
 /// Reads a DXF feature cache: CAD layer name -> GeoJSON features.
@@ -442,7 +491,7 @@ List<Map<String, dynamic>> _splitFeature(
         'properties': props,
       };
   // Coordinate budget per piece, from the same estimate as the chunker.
-  final budget = ((maxBytes - 150) / 24).floor().clamp(2, 1 << 30);
+  final budget = ((maxBytes - 150) / 40).floor().clamp(2, 1 << 30);
   if (type == 'LineString') {
     final coords = (geom['coordinates'] as List).cast<List>();
     if (coords.length < 2) return [f];
@@ -461,30 +510,31 @@ List<Map<String, dynamic>> _splitFeature(
   }
   if (type == 'Polygon') {
     final rings = (geom['coordinates'] as List).cast<List>();
-    final out = <Map<String, dynamic>>[];
-    for (final ring in rings) {
-      final coords = ring.cast<List>();
-      if (24 * coords.length + 150 <= maxBytes) {
-        out.add(piece({
+    if (rings.isEmpty) return [f];
+    // Never emit hole rings (rings[1..]) as standalone filled polygons.
+    final coords = rings.first.cast<List>();
+    if (40 * coords.length + 150 <= maxBytes) {
+      return [
+        piece({
           'type': 'Polygon',
           'coordinates': [coords],
+        }),
+      ];
+    }
+    final out = <Map<String, dynamic>>[];
+    var i = 0;
+    while (i < coords.length) {
+      final end = (i + budget).clamp(0, coords.length);
+      final part = coords.sublist(i, end);
+      if (part.length >= 3) {
+        out.add(piece({
+          'type': 'Polygon',
+          'coordinates': [
+            [...part, part.first]
+          ],
         }));
-      } else {
-        var i = 0;
-        while (i < coords.length) {
-          final end = (i + budget).clamp(0, coords.length);
-          final part = coords.sublist(i, end);
-          if (part.length >= 3) {
-            out.add(piece({
-              'type': 'Polygon',
-              'coordinates': [
-                [...part, part.first]
-              ],
-            }));
-          }
-          i = end;
-        }
       }
+      i = end;
     }
     return out.isEmpty ? [f] : out;
   }
@@ -492,9 +542,15 @@ List<Map<String, dynamic>> _splitFeature(
 }
 
 /// Cheap size estimate for one GeoJSON feature: coordinates dominate.
-/// One coordinate pair serializes to ~24 bytes ("[115.123456,-2.123456]").
-int estimateFeatureBytes(Map<String, dynamic> f) =>
-    24 * _coordPairCount((f['geometry'] as Map)['coordinates']) + 150;
+/// One coordinate pair serializes to ~40 bytes, plus label UTF-8 text.
+int estimateFeatureBytes(Map<String, dynamic> f) {
+  final props = f['properties'] as Map?;
+  final text = props?['text'];
+  final textBytes = text is String ? utf8.encode(text).length : 0;
+  return 40 * _coordPairCount((f['geometry'] as Map)['coordinates']) +
+      textBytes +
+      150;
+}
 
 /// Counts coordinate *pairs* ([lon, lat]) in a nested coordinate array.
 int _coordPairCount(dynamic coords) {
