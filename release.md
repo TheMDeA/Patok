@@ -1,23 +1,18 @@
-# Patok v1.2.0
+# Patok v1.2.1
 
-Hardened GeoPDF/DXF parsing, crash-safe track checkpointing, GPX/GeoJSON field
-export, and UI/Android reliability updates.
+Fixes DXF drawings not appearing on the map when opened, with offline bundled
+glyphs, isolated geometry/label sources, and faster vector layer styling.
 
-## What's new
-- Export saved waypoints, measurements, and tracks as GPX or GeoJSON from the
-  Field screen (copied to clipboard)
-- Crash-safe track checkpointing with a partial-track recovery card on the
-  Field screen if recording is interrupted
-- "Open with Patok" share and view intent support for `.dxf` drawings alongside
-  `.pdf` maps
-- Hardened GeoPDF support: rejects encrypted PDFs cleanly, guards `/Prev` xref
-  cycles, supports hybrid `/XRefStm`, inherits parent `/MediaBox`/`/CropBox`/
-  `/Rotate`, shifts `/CropBox` origins, and supports rotated `/CTM`, nested
-  `/Registration`, and `/ProjectionType /UT`
-- Hardened DXF parsing & rendering: clear error for Binary DXF, filters Paper
-  Space and polyface face records, respects frozen layers, fixes `TEXT`/`MTEXT`
-  alignment/cleanup/rotation, fixes `HATCH` bulges/CW edge-arcs/holes, closes
-  `SPLINE`s, case-insensitive block/layer lookup, and full 256-color ACI palette
-- Smoother map state and UI: serialized overlays and DXF layer z-ordering,
-  rotated scale-bar math, map-ready jump gating, immediate stalled-download
-  cancellation, and hardened Android track service/GNSS lifecycle
+## What's fixed
+- **DXF overlays now render reliably offline**: bundled `NotoSansRegular` SDF
+  glyphs in the APK assets, configured local `"glyphs"` in the map style,
+  separated DXF vector geometry (`fill`, `line`, `point`) from text labels onto
+  independent GeoJSON sources so label glyphs never drop vector tiles, and
+  sanitized unsupported characters in labels
+- **Faster vector rendering**: switched DXF fills, lines, and points to
+  data-driven per-feature color expressions instead of spawning separate layers
+  per CAD color
+- **Race, permission & zoom fixes**: eliminated a style-reload vs. `openDxf`
+  race condition, gated `myLocationRenderMode` on location permission,
+  validated projected WGS84 coordinates, and hardened DXF zoom for
+  single-point, 1D-line, and follow-me states

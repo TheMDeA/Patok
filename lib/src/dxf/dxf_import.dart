@@ -115,7 +115,14 @@ Map<String, List<Map<String, dynamic>>> buildDxfFeatures(
     } catch (_) {
       return null;
     }
-    if (!lon.isFinite || !lat.isFinite) return null;
+    if (!lon.isFinite ||
+        !lat.isFinite ||
+        lon < -180 ||
+        lon > 180 ||
+        lat < -90 ||
+        lat > 90) {
+      return null;
+    }
     if (lon < minLon) minLon = lon;
     if (lat < minLat) minLat = lat;
     if (lon > maxLon) maxLon = lon;

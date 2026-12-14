@@ -249,6 +249,36 @@ void main() {
     expect(bounds, isEmpty);
   });
 
+  test('overflowing UTM projection points are skipped while valid bounds hold',
+      () {
+    final doc = DxfDocument(
+      layers: {'PIT': DxfLayer(name: 'PIT', colorIndex: 1)},
+      entities: [
+        DxfLine(
+          layer: 'PIT',
+          a: const DxfPoint(500000, 9760000),
+          b: const DxfPoint(501000, 9761000),
+        ),
+        DxfPointEntity(
+          layer: 'PIT',
+          position: const DxfPoint(5e7, 9760000),
+        ),
+      ],
+    );
+    final bounds = <double>[];
+    final features = buildDxfFeatures(
+      doc,
+      DxfUtm(zone: 50, southernHemisphere: true),
+      bounds,
+    );
+    expect(features['PIT'], hasLength(1));
+    expect(bounds, hasLength(4));
+    expect(bounds[0], inInclusiveRange(-180.0, 180.0));
+    expect(bounds[2], inInclusiveRange(-180.0, 180.0));
+    expect(bounds[1], inInclusiveRange(-90.0, 90.0));
+    expect(bounds[3], inInclusiveRange(-90.0, 90.0));
+  });
+
   test('HATCH with two disjoint loops becomes two polygons', () {
     const hatchDxf = '''
 0

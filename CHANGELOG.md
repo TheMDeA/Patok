@@ -3,6 +3,22 @@
 All notable changes to Patok are documented here. Entries are user-facing
 and concise.
 
+## [1.2.1] - 2026-12-14
+
+### Fixed
+- Fixed DXF drawings not appearing on the map by bundling offline SDF glyphs
+  (`NotoSansRegular`) in Android assets, configuring `"glyphs"` in
+  `assets/map_style.json`, separating DXF vector geometry from text labels onto
+  independent GeoJSON sources, and sanitizing unbundled Unicode characters in
+  labels
+- Simplified DXF vector styling to data-driven per-feature colors (`fill`,
+  `line`, `point`), reducing layer count and speeding up rendering and opacity
+  updates
+- Fixed a style-reload vs. `openDxf` race condition, gated `MapLibreMap`
+  `myLocationRenderMode` on location permission, validated projected WGS84
+  bounds, and hardened DXF camera zoom (handling single-point/1D-line extents
+  and disabling follow-me mode)
+
 ## [1.2.0] - 2026-12-13
 
 ### Added

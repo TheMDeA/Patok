@@ -175,14 +175,18 @@ class MapScreenState extends State<MapScreen> {
   Future<void> _onStyleLoaded() => _styleGuard.run(_onStyleLoadedInner);
 
   Future<void> _onStyleLoadedInner() async {
-    // A style reload wipes all custom layers/sources: rebuild the
-    // annotation stack first so the PDF & DXF overlays below can reference it.
+    // A style reload wipes all custom layers/sources: clear DXF tracking
+    // while _styleReady is false, rebuild the annotation stack first so
+    // PDF & DXF overlays can reference it, then refresh both overlays.
+    _styleReady = false;
     _annLayersReady = false;
+    await _dxfGuard.run(() async {
+      _dxfOverlays.clear();
+    });
     await _ensureAnnotationLayers();
+    if (!_annLayersReady) return;
+    _styleReady = true;
     await _refreshOverlays();
-    // DXF native layers died with the style: drop the Dart-side tracking
-    // so _refreshDxfOverlays() re-adds them below.
-    _dxfOverlays.clear();
     await _refreshDxfOverlays();
     await _loadFieldData();
     await _redrawAnnotations();
@@ -571,6 +575,7 @@ class MapScreenState extends State<MapScreen> {
         maxLat > 90) {
       return;
     }
+    if (_followMe && mounted) setState(() => _followMe = false);
     await c.animateCamera(
       CameraUpdate.newLatLngBounds(
         LatLngBounds(
@@ -644,10 +649,10 @@ class MapScreenState extends State<MapScreen> {
   Future<bool> _waitForMapReady() async {
     for (var i = 0; i < 50; i++) {
       if (!mounted) return false;
-      if (_controller != null && _annLayersReady) return true;
+      if (_controller != null && _styleReady && _annLayersReady) return true;
       await Future.delayed(const Duration(milliseconds: 200));
     }
-    return mounted && _controller != null && _annLayersReady;
+    return mounted && _controller != null && _styleReady && _annLayersReady;
   }
 
   /// Re-renders overlays for all visible maps (e.g. after an import).
@@ -850,6 +855,7 @@ class MapScreenState extends State<MapScreen> {
   static const _lyrWaypoints = 'patok_lyr_waypoints';
 
   bool _annLayersReady = false;
+  bool _styleReady = false;
 
   static Map<String, dynamic> _emptyFc() => {
         'type': 'FeatureCollection',
@@ -1119,12 +1125,14 @@ class MapScreenState extends State<MapScreen> {
   // ---------------------------------------------------------- DXF overlays
 
   static String _dxfSourceId(String id, int ci) => 'patok_src_dxf_${id}_$ci';
-  static String _dxfFillId(String id, int ci, int li) =>
-      'patok_lyr_dxf_${id}_${ci}_fill_$li';
-  static String _dxfLineId(String id, int ci, int li) =>
-      'patok_lyr_dxf_${id}_${ci}_line_$li';
-  static String _dxfPointId(String id, int ci, int li) =>
-      'patok_lyr_dxf_${id}_${ci}_pt_$li';
+  static String _dxfLabelSourceId(String id, int ci) =>
+      'patok_src_dxf_${id}_${ci}_lbl';
+  static String _dxfFillId(String id, int ci) =>
+      'patok_lyr_dxf_${id}_${ci}_fill';
+  static String _dxfLineId(String id, int ci) =>
+      'patok_lyr_dxf_${id}_${ci}_line';
+  static String _dxfPointId(String id, int ci) =>
+      'patok_lyr_dxf_${id}_${ci}_pt';
   static String _dxfLabelId(String id, int ci, [String suffix = '']) =>
       'patok_lyr_dxf_${id}_${ci}_label$suffix';
 
@@ -1135,7 +1143,7 @@ class MapScreenState extends State<MapScreen> {
 
   Future<void> _refreshDxfOverlaysInner() async {
     final c = _controller;
-    if (c == null) return;
+    if (c == null || !_styleReady) return;
     await _ensureAnnotationLayers();
     if (!_annLayersReady) return;
     final want = <String, DxfImport>{
@@ -1165,7 +1173,10 @@ class MapScreenState extends State<MapScreen> {
 
   Future<void> _addDxfOverlay(DxfImport imp) async {
     final c = _controller;
-    if (c == null) return;
+    if (c == null || !_styleReady) return;
+    if (_dxfOverlays.containsKey(imp.id)) {
+      await _removeDxfOverlay(imp.id);
+    }
     final Map<String, List<Map<String, dynamic>>> features;
     try {
       features = await readDxfCache(_scope.library.dxfCachePath(imp));
@@ -1178,80 +1189,114 @@ class MapScreenState extends State<MapScreen> {
       ..chunks = [
         for (final chunk in chunkDxfFeatures(features)) DxfChunk.analyze(chunk),
       ];
+    if (st.chunks.isEmpty) {
+      _dxfError('No visible features found in "${imp.name}".');
+      return;
+    }
     _dxfOverlays[imp.id] = st;
     try {
       for (var ci = 0; ci < st.chunks.length; ci++) {
         final chunk = st.chunks[ci];
-        final sid = _dxfSourceId(imp.id, ci);
-        await c.addGeoJsonSource(sid, _dxfChunkData(st, chunk));
-        for (var li = 0; li < chunk.fillColors.length; li++) {
-          final color = chunk.fillColors[li];
-          await c.addFillLayer(
-            sid,
-            _dxfFillId(imp.id, ci, li),
-            FillLayerProperties(
-              fillColor: color,
-              fillOpacity: 0.35 * imp.opacity,
-            ),
-            belowLayerId: _lyrGrid,
-            filter: _dxfFilter('fill', color),
-          );
-          st.layerIds.add(_dxfFillId(imp.id, ci, li));
-        }
-        for (var li = 0; li < chunk.lineColors.length; li++) {
-          final color = chunk.lineColors[li];
-          await c.addLineLayer(
-            sid,
-            _dxfLineId(imp.id, ci, li),
-            LineLayerProperties(
-              lineColor: color,
-              lineWidth: 2.0,
-              lineOpacity: imp.opacity,
-            ),
-            belowLayerId: _lyrGrid,
-            filter: _dxfFilter('line', color),
-          );
-          st.layerIds.add(_dxfLineId(imp.id, ci, li));
-        }
-        for (var li = 0; li < chunk.pointColors.length; li++) {
-          final color = chunk.pointColors[li];
-          await c.addCircleLayer(
-            sid,
-            _dxfPointId(imp.id, ci, li),
-            CircleLayerProperties(
-              circleColor: color,
-              circleRadius: 5.0,
-              circleStrokeWidth: 1.5,
-              circleStrokeColor: '#000000',
-              circleOpacity: imp.opacity,
-            ),
-            belowLayerId: _lyrGrid,
-            filter: _dxfFilter('point', color),
-          );
-          st.layerIds.add(_dxfPointId(imp.id, ci, li));
-        }
-        for (final ll in chunk.labelLayers) {
-          final lid = _dxfLabelId(imp.id, ci, ll.suffix);
-          await c.addSymbolLayer(
-            sid,
-            lid,
-            SymbolLayerProperties(
-              textField: const ['get', 'text'],
-              textSize: ll.size,
-              textRotate: const [
-                'coalesce',
-                ['get', 'rotation'],
-                0,
+        if (chunk.hasGeometry) {
+          final sid = _dxfSourceId(imp.id, ci);
+          await c.addGeoJsonSource(sid, chunk.geometryGeoJson(imp.cadLayers));
+          st.sourceIds.add(sid);
+          if (chunk.hasFills) {
+            final lid = _dxfFillId(imp.id, ci);
+            await c.addFillLayer(
+              sid,
+              lid,
+              FillLayerProperties(
+                fillColor: const ['to-color', ['get', 'color'], '#FFFFFF'],
+                fillOpacity: 0.35 * imp.opacity,
+              ),
+              belowLayerId: _lyrGrid,
+              filter: const [
+                '==',
+                ['get', 'kind'],
+                'fill',
               ],
-              textColor: '#FFFFFF',
-              textHaloColor: '#000000',
-              textHaloWidth: 1.5,
-              textOpacity: imp.opacity,
-            ),
-            belowLayerId: _lyrGrid,
-            filter: ll.filter,
-          );
-          st.layerIds.add(lid);
+            );
+            st.layerIds.add(lid);
+            st.fillLayerIds.add(lid);
+          }
+          if (chunk.hasLines) {
+            final lid = _dxfLineId(imp.id, ci);
+            await c.addLineLayer(
+              sid,
+              lid,
+              LineLayerProperties(
+                lineColor: const ['to-color', ['get', 'color'], '#FFFFFF'],
+                lineWidth: 2.0,
+                lineOpacity: imp.opacity,
+              ),
+              belowLayerId: _lyrGrid,
+              filter: const [
+                '==',
+                ['get', 'kind'],
+                'line',
+              ],
+            );
+            st.layerIds.add(lid);
+            st.lineLayerIds.add(lid);
+          }
+          if (chunk.hasPoints) {
+            final lid = _dxfPointId(imp.id, ci);
+            await c.addCircleLayer(
+              sid,
+              lid,
+              CircleLayerProperties(
+                circleColor: const ['to-color', ['get', 'color'], '#FFFFFF'],
+                circleRadius: 5.0,
+                circleStrokeWidth: 1.5,
+                circleStrokeColor: '#000000',
+                circleOpacity: imp.opacity,
+              ),
+              belowLayerId: _lyrGrid,
+              filter: const [
+                '==',
+                ['get', 'kind'],
+                'point',
+              ],
+            );
+            st.layerIds.add(lid);
+            st.pointLayerIds.add(lid);
+          }
+        }
+        if (chunk.hasLabels) {
+          try {
+            final lsid = _dxfLabelSourceId(imp.id, ci);
+            await c.addGeoJsonSource(lsid, chunk.labelGeoJson(imp.cadLayers));
+            st.sourceIds.add(lsid);
+            st.labelSourceChunks.add(ci);
+            for (final ll in chunk.labelLayers) {
+              final lid = _dxfLabelId(imp.id, ci, ll.suffix);
+              await c.addSymbolLayer(
+                lsid,
+                lid,
+                SymbolLayerProperties(
+                  textField: const ['get', 'text'],
+                  textFont: const [dxfGlyphFontName],
+                  textSize: ll.size,
+                  textRotate: const [
+                    'coalesce',
+                    ['get', 'rotation'],
+                    0,
+                  ],
+                  textColor: '#FFFFFF',
+                  textHaloColor: '#000000',
+                  textHaloWidth: 1.5,
+                  textOpacity: imp.opacity,
+                ),
+                belowLayerId: _lyrGrid,
+                filter: ll.filter,
+              );
+              st.layerIds.add(lid);
+              st.labelLayerIds.add(lid);
+            }
+          } catch (e) {
+            debugPrint('Patok: DXF labels skipped for ${imp.id}#$ci: $e');
+          }
         }
       }
       st.appliedOpacity = imp.opacity;
@@ -1270,45 +1315,18 @@ class MapScreenState extends State<MapScreen> {
     );
   }
 
-  static List<dynamic> _dxfFilter(String kind, String? color) => [
-        'all',
-        [
-          '==',
-          ['get', 'kind'],
-          kind,
-        ],
-        if (color != null)
-          [
-            '==',
-            ['get', 'color'],
-            color,
-          ],
-      ];
-
-  Map<String, dynamic> _dxfChunkData(
-    DxfOverlayState st,
-    DxfChunk chunk,
-  ) =>
-      {
-        'type': 'FeatureCollection',
-        'features': [
-          for (final entry in chunk.byCadLayer.entries)
-            if (st.imp.cadLayers[entry.key] ?? true) ...entry.value,
-        ],
-      };
-
   Future<void> _removeDxfOverlay(String id) async {
     final c = _controller;
     final st = _dxfOverlays.remove(id);
     if (c == null || st == null) return;
-    for (final lid in st.layerIds) {
+    for (final lid in st.layerIds.reversed) {
       try {
         await c.removeLayer(lid);
       } catch (_) {}
     }
-    for (var ci = 0; ci < st.chunks.length; ci++) {
+    for (final sid in st.sourceIds) {
       try {
-        await c.removeSource(_dxfSourceId(id, ci));
+        await c.removeSource(sid);
       } catch (_) {}
     }
   }
@@ -1319,13 +1337,22 @@ class MapScreenState extends State<MapScreen> {
     if (c == null || st == null) return;
     try {
       await Future.wait([
-        for (var ci = 0; ci < st.chunks.length; ci++)
-          if (onlyCadLayer == null ||
-              st.chunks[ci].byCadLayer.containsKey(onlyCadLayer))
+        for (var ci = 0; ci < st.chunks.length; ci++) ...[
+          if (st.chunks[ci].hasGeometry &&
+              (onlyCadLayer == null ||
+                  st.chunks[ci].geometryByCadLayer.containsKey(onlyCadLayer)))
             c.setGeoJsonSource(
               _dxfSourceId(id, ci),
-              _dxfChunkData(st, st.chunks[ci]),
+              st.chunks[ci].geometryGeoJson(st.imp.cadLayers),
             ),
+          if (st.labelSourceChunks.contains(ci) &&
+              (onlyCadLayer == null ||
+                  st.chunks[ci].labelsByCadLayer.containsKey(onlyCadLayer)))
+            c.setGeoJsonSource(
+              _dxfLabelSourceId(id, ci),
+              st.chunks[ci].labelGeoJson(st.imp.cadLayers),
+            ),
+        ],
       ]);
       st.appliedCadFingerprint = _cadLayersFingerprint(st.imp);
     } catch (e) {
@@ -1340,28 +1367,26 @@ class MapScreenState extends State<MapScreen> {
     if (c == null || st == null) return;
     try {
       await Future.wait([
-        for (var ci = 0; ci < st.chunks.length; ci++) ...[
-          for (var li = 0; li < st.chunks[ci].fillColors.length; li++)
-            c.setLayerProperties(
-              _dxfFillId(imp.id, ci, li),
-              FillLayerProperties(fillOpacity: 0.35 * imp.opacity),
-            ),
-          for (var li = 0; li < st.chunks[ci].lineColors.length; li++)
-            c.setLayerProperties(
-              _dxfLineId(imp.id, ci, li),
-              LineLayerProperties(lineOpacity: imp.opacity),
-            ),
-          for (var li = 0; li < st.chunks[ci].pointColors.length; li++)
-            c.setLayerProperties(
-              _dxfPointId(imp.id, ci, li),
-              CircleLayerProperties(circleOpacity: imp.opacity),
-            ),
-          for (final ll in st.chunks[ci].labelLayers)
-            c.setLayerProperties(
-              _dxfLabelId(imp.id, ci, ll.suffix),
-              SymbolLayerProperties(textOpacity: imp.opacity),
-            ),
-        ],
+        for (final lid in st.fillLayerIds)
+          c.setLayerProperties(
+            lid,
+            FillLayerProperties(fillOpacity: 0.35 * imp.opacity),
+          ),
+        for (final lid in st.lineLayerIds)
+          c.setLayerProperties(
+            lid,
+            LineLayerProperties(lineOpacity: imp.opacity),
+          ),
+        for (final lid in st.pointLayerIds)
+          c.setLayerProperties(
+            lid,
+            CircleLayerProperties(circleOpacity: imp.opacity),
+          ),
+        for (final lid in st.labelLayerIds)
+          c.setLayerProperties(
+            lid,
+            SymbolLayerProperties(textOpacity: imp.opacity),
+          ),
       ]);
       st.appliedOpacity = imp.opacity;
     } catch (e) {
@@ -1371,37 +1396,53 @@ class MapScreenState extends State<MapScreen> {
 
   Future<void> _zoomToDxf(DxfImport imp) async {
     final c = _controller;
-    if (c == null || imp.bounds.length != 4) return;
-    final b = imp.bounds;
-    if (b.any((v) => !v.isFinite) ||
-        b[2] - b[0] < 1e-9 ||
-        b[3] - b[1] < 1e-9) {
+    if (c == null) return;
+    final plan = planDxfZoom(imp.bounds);
+    if (plan is DxfZoomInvalid) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text(
-              'Could not zoom to "${imp.name}": the drawing has no usable extent.',
-            ),
+            content: Text('Could not zoom to "${imp.name}": ${plan.reason}'),
           ),
         );
       }
       return;
     }
+    if (_followMe && mounted) setState(() => _followMe = false);
     try {
-      await c.animateCamera(
-        CameraUpdate.newLatLngBounds(
-          LatLngBounds(
-            southwest: LatLng(b[1], b[0]),
-            northeast: LatLng(b[3], b[2]),
-          ),
-          left: 24,
-          top: 24,
-          right: 24,
-          bottom: 24,
-        ),
-      );
+      switch (plan) {
+        case DxfZoomPoint(:final lon, :final lat, :final zoom):
+          await c.animateCamera(
+            CameraUpdate.newLatLngZoom(LatLng(lat, lon), zoom),
+          );
+        case DxfZoomBounds(
+            :final minLon,
+            :final minLat,
+            :final maxLon,
+            :final maxLat,
+          ):
+          await c.animateCamera(
+            CameraUpdate.newLatLngBounds(
+              LatLngBounds(
+                southwest: LatLng(minLat, minLon),
+                northeast: LatLng(maxLat, maxLon),
+              ),
+              left: 24,
+              top: 24,
+              right: 24,
+              bottom: 24,
+            ),
+          );
+        case DxfZoomInvalid():
+          return;
+      }
     } catch (e) {
       debugPrint('Patok: zoom to DXF failed: $e');
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not zoom to "${imp.name}".')),
+        );
+      }
     }
   }
 
@@ -1843,7 +1884,9 @@ class MapScreenState extends State<MapScreen> {
             MapLibreMap(
               styleString: _styleJson!,
               myLocationEnabled: _hasLocationPermission,
-              myLocationRenderMode: MyLocationRenderMode.compass,
+              myLocationRenderMode: _hasLocationPermission
+                  ? MyLocationRenderMode.compass
+                  : MyLocationRenderMode.normal,
               myLocationTrackingMode: _followMe
                   ? MyLocationTrackingMode.tracking
                   : MyLocationTrackingMode.none,
